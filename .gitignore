@@ -1,0 +1,4 @@
+/target
+
+# Exported chat transcripts land here; they contain full conversation content.
+*-local-command-caveat*.txt
