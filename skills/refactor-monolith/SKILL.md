@@ -333,6 +333,7 @@ module storage: save_session(state) -> ...                          [green, comm
 | "There are no tests, so I'll just be careful" | Careful is not a verification strategy. Golden-master tests take an hour and catch what care misses. |
 | "This code is so bad, behavior preservation doesn't matter" | Bad-looking code often encodes real fixes. Preserve first; judge later with tests around you. |
 | "I'll fix this little bug while I'm in here" | Now the diff changes behavior and structure at once, and the tests can't tell you which broke. Note it, move on. |
+| "I put the bug fix in its own clearly-labeled commit, so it's fine" | A labeled behavior change is still a behavior change inside a campaign that promised none. The label doesn't make it in scope — note it in the plan file; ship it as a separate change after. |
 | "Renaming things as I move them is basically free" | Renames double the diff and hide relocation errors inside it. Verbatim moves are auditable at a glance. |
 | "The plan file is overhead, I'll remember" | You are an agent; your context ends. The plan file is the campaign's memory across sessions and agents. |
 | "One shared `utils` module is convenient" | The junk drawer is how the last monolith started. Every function has a real home; find it. |

@@ -323,6 +323,7 @@ function generate_report(kind, data):
 | "We'll do the restructure on a branch and merge when done" | The long-lived branch diverges daily and dies in merge hell. Small green steps on the mainline survive. |
 | "Both paths can coexist; we'll delete the old one someday" | Someday never comes, and now there are two systems to maintain. Deletion goes on the checklist on day one. |
 | "These duplicates are obviously the same, just unify them" | They differ, and one difference is a bug fix from an outage. Diff first, choose deliberately. |
+| "The variants disagree, so it's a live bug — unifying is a fix, not a change" | Which variant is *right* is a product decision you don't own. Preserve both behaviors, document the disagreement in the plan file, and let the owner rule on it outside the campaign. |
 | "The schema tweak is internal, nobody will notice" | Persisted data and wire formats are behavior. Somebody's parser will notice at 2 a.m. |
 | "I'll fix this bug while I'm moving the code" | Now the tests can't tell the relocation from the fix. Note it, move on, fix separately. |
 | "Renaming everything to the new vocabulary in one pass is cleaner" | The thousand-line rename diff hides real errors and collides with all in-flight work. Module by module. |
