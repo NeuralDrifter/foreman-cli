@@ -327,6 +327,7 @@ Chaining differs by shell, and getting it wrong wastes a round trip:
 
 - **PowerShell 5.1** rejects `&&` and `||` as parse errors. Use `;` to run sequentially, or `if ($?) { ... }` to run only on success.
 - POSIX shells accept `&&`/`||` normally.
+- **PowerShell wraps native stderr in error records.** Redirecting a native command with `2>&1` makes ordinary output — a compiler's progress line, git's summary — arrive dressed as `RemoteException` / `At line:1 char:1` noise, and `$?` reads false even when the command succeeded. Judge a native command by its exit code and actual text, not by PowerShell's error dressing, and skip the redirect when stderr is captured for you anyway.
 
 Prefer one command per call. It makes failures attributable to a single operation instead of a chain.
 
@@ -351,9 +352,12 @@ Before any substantial or risky change, in this order:
 
 ```bash
 git status                    # 1. is the tree clean? if not, understand why
-git add -A && git commit -m "baseline before <the work>"   # 2. or stash, if these changes aren't yours to commit
+git add -A                    # 2. or stash, if these changes aren't yours to commit
+git commit -m "baseline before <the work>"
 git log --oneline -1          # 3. verify the baseline exists
 ```
+
+(One command per line on purpose — `&&` chaining is a parse error in the PowerShell this runs under; see Shell dialect below.)
 
 If the repository has no history yet (`git status` errors, or there is no `.git`):
 

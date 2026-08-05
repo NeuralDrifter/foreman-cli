@@ -426,7 +426,7 @@ Then state which assumptions the code makes and where each is enforced. An assum
 
 ## Fixing and Verification
 
-**Present fixes as diffs.** Show the vulnerable lines and the hardened replacement clearly enough to apply by hand. Modify files only when the user asks; keep changes to one file at a time and read the result back.
+**Present fixes as diffs.** Show the vulnerable lines and the hardened replacement clearly enough to apply by hand. Modify files only when the user asks — and then through the file-editing tools (`edit_file`, `write_file`), never shell text manipulation; one file at a time, each verified by test or read-back.
 
 **Fix at the chokepoint, not the call site.** A header belongs in the response pipeline, CSRF in the middleware chain, authorization in the router or a shared guard, escaping in the template layer. A fix applied to one handler will be missed by the next handler someone writes. When you find one instance, check every sibling and report the pattern.
 

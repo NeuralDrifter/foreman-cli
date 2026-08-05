@@ -197,6 +197,7 @@ Extraction converts implicit same-file access into an explicit interface. Everyt
 - **Visibility.** What was reachable because it shared a file is not reachable across the boundary. Languages that default to private make you say so item by item — and some make *fields* private individually even when the type itself is public, so "I made the struct public" does not mean callers can use it.
 - **Names the moved code depended on.** Helpers, constants, and types it referenced need to come along or be imported. This is the half that nothing checks in a dynamic language.
 - **The entry point.** While the original file is being carved up, the file holding `main` (or the framework's entry symbol) can briefly stop providing it. If that happens, the move was cut too coarse — take a smaller slice rather than patching around it.
+- **Tests colocated with the monolith.** When the language keeps unit tests beside the code (in-file test modules, sibling test files), a region's tests reference internals that just moved. Left at the old site, they force the new module to widen visibility for exactly one caller — the stranded tests — and the "thin" entry file ends up mostly tests. Move a region's tests to its new module in the same move or the one immediately after; visibility opened only to serve a stranded test is a boundary drawn wrong.
 
 **How you find out decides how you verify.** A compiler that refuses the build hands you the complete list for free: fix exactly what it names and nothing more. Where nothing checks — dynamic languages, reflection, dependency injection by string name, templates resolved at runtime — the build *and* the unit tests can pass while a moved function references a name that never arrived. There, green is not evidence. Exercise the moved code through a path that actually runs it before you commit the move.
 
@@ -345,6 +346,7 @@ module storage: save_session(state) -> ...                          [green, comm
 | An exact-match edit keeps being refused on a big block | Stop re-guessing invisible bytes; copy verbatim from tool output, or splice by line range keeping the file's own terminator |
 | Destination module is hundreds of lines | Assemble it: write the small header, relocate the body by line-range copy — never retype what you can move byte-for-byte |
 | Language has no compile-time check (dynamic, reflection, string-keyed DI) | Green isn't evidence — run the moved code through a real path before committing |
+| Tests for a moved region still live in the old file | Move them to the region's new module (same move or the next); don't widen visibility to serve a stranded test site |
 | Build reports the entry point missing | The move was too coarse; revert and take a smaller slice |
 | Two regions share mutable state | `lift-shared-state` before separating them |
 | Extraction would touch 50 call sites at once | `introduce-facade` first, then move behind it |
