@@ -489,6 +489,23 @@ fn search_needles(args: &serde_json::Value) -> Vec<String> {
     }
 }
 
+/// Append this file's matching lines to `out`; true means the result limit was
+/// hit and the caller should stop walking.
+fn search_in_file(p: &std::path::Path, needles: &[String], out: &mut String, hits: &mut usize) -> bool {
+    let Ok(content) = std::fs::read_to_string(p) else { return false };
+    for (i, line) in content.lines().enumerate() {
+        let lowered = line.to_lowercase();
+        if needles.iter().any(|n| lowered.contains(n)) {
+            out.push_str(&format!("{}:{}: {}\n", p.display(), i + 1, line.trim()));
+            *hits += 1;
+            if *hits >= MAX_SEARCH_RESULTS {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn tool_search_files(args: &serde_json::Value) -> String {
     let needles = search_needles(args);
     if needles.is_empty() {
@@ -497,48 +514,65 @@ fn tool_search_files(args: &serde_json::Value) -> String {
     let root = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
     let extension = args.get("extension").and_then(|v| v.as_str());
 
+    // A silent nothing here once cost a whole campaign: searches scoped to a
+    // file path returned "No matches" for symbols that plainly existed, and the
+    // model spent rounds concluding the tool was flaky. Name the real problem.
+    let root_path = std::path::PathBuf::from(root);
+    if !root_path.exists() {
+        return format!(
+            "Error: path '{}' does not exist. Check the spelling, or omit 'path' to search the current directory.",
+            root
+        );
+    }
+
     let mut out = String::new();
     let mut hits = 0usize;
-    let mut stack = vec![std::path::PathBuf::from(root)];
+    let mut truncated = false;
 
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        for entry in entries.flatten() {
-            if hits >= MAX_SEARCH_RESULTS {
-                out.push_str(&format!("...[truncated at {} matches]\n", MAX_SEARCH_RESULTS));
-                return out;
-            }
-            let p = entry.path();
-            if p.is_dir() {
-                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if !matches!(name, ".git" | "target" | "node_modules" | ".venv" | "dist" | "build") {
-                    stack.push(p);
-                }
-                continue;
-            }
-            if let Some(ext) = extension {
-                let want = ext.trim_start_matches('.').to_lowercase();
-                let got = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-                if want != got {
+    if root_path.is_file() {
+        truncated = search_in_file(&root_path, &needles, &mut out, &mut hits);
+    } else {
+        let mut stack = vec![root_path];
+        'walk: while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if !matches!(name, ".git" | "target" | "node_modules" | ".venv" | "dist" | "build") {
+                        stack.push(p);
+                    }
                     continue;
                 }
-            }
-            let Ok(content) = std::fs::read_to_string(&p) else { continue };
-            for (i, line) in content.lines().enumerate() {
-                let lowered = line.to_lowercase();
-                if needles.iter().any(|n| lowered.contains(n)) {
-                    out.push_str(&format!("{}:{}: {}\n", p.display(), i + 1, line.trim()));
-                    hits += 1;
-                    if hits >= MAX_SEARCH_RESULTS {
-                        break;
+                if let Some(ext) = extension {
+                    let want = ext.trim_start_matches('.').to_lowercase();
+                    let got = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+                    if want != got {
+                        continue;
                     }
+                }
+                if search_in_file(&p, &needles, &mut out, &mut hits) {
+                    truncated = true;
+                    break 'walk;
                 }
             }
         }
     }
 
+    if truncated {
+        out.push_str(&format!("...[truncated at {} matches]\n", MAX_SEARCH_RESULTS));
+        return out;
+    }
     if hits == 0 {
-        format!("No matches for [{}] under '{}'", needles.join(", "), root)
+        // '|' in a single pattern is almost always an attempted regex OR, and a
+        // literal miss teaches nothing unless it says so.
+        let pipe_hint = if needles.len() == 1 && needles[0].contains('|') {
+            " Note: patterns are literal substrings, not regex — '|' does not mean OR. \
+             Pass an array of strings to match any of several patterns."
+        } else {
+            ""
+        };
+        format!("No matches for [{}] under '{}'.{}", needles.join(", "), root, pipe_hint)
     } else {
         out
     }
@@ -862,6 +896,59 @@ fn matches_but_for_whitespace(buf: &str, old: &str) -> bool {
     (0..=lines.len() - window).any(|i| same_ignoring_whitespace(&lines[i..i + window].join("\n"), old))
 }
 
+/// Longest prefix of `old` (in bytes, always on a char boundary) that appears
+/// anywhere in `buf`. Substring-ness of prefixes is monotonic — if a prefix is
+/// absent, every longer prefix is too — so binary search over the length works.
+fn longest_found_prefix(buf: &str, old: &str) -> usize {
+    let ends: Vec<usize> = old.char_indices().skip(1).map(|(i, _)| i).chain([old.len()]).collect();
+    let mut best = 0usize;
+    let (mut lo, mut hi) = (0isize, ends.len() as isize - 1);
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        if buf.contains(&old[..ends[mid as usize]]) {
+            best = ends[mid as usize];
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    best
+}
+
+/// Diagnostic for a failed exact match: locate the longest prefix of `old` that
+/// really is in `buf` and show, debug-escaped, how the file and the snippet each
+/// continue from there. Exists because a snippet with its backslashes in the
+/// wrong order was refused five times running — the model could only re-guess
+/// the invisible difference until an error message showed the actual bytes.
+/// Sound wherever the prefix occurs: maximality means no occurrence continues
+/// matching any further. Only used for diagnostics — never to decide a match.
+fn divergence_hint(buf: &str, old: &str) -> String {
+    const MIN_ANCHOR: usize = 8; // bytes; shorter anchors are coincidence, not context
+    const CONTEXT: usize = 24; // chars of matched tail shown to re-anchor the reader
+    const SHOW: usize = 32; // chars of each continuation shown
+    let plen = longest_found_prefix(buf, old);
+    if plen < MIN_ANCHOR || plen >= old.len() {
+        return String::new();
+    }
+    let prefix = &old[..plen];
+    let Some(pos) = buf.find(prefix) else { return String::new() };
+    let tail_start = prefix
+        .char_indices()
+        .rev()
+        .map(|(i, _)| i)
+        .nth(CONTEXT.saturating_sub(1))
+        .unwrap_or(0);
+    let file_next: String = buf[pos + plen..].chars().take(SHOW).collect();
+    let snip_next: String = old[plen..].chars().take(SHOW).collect();
+    format!(
+        " The snippet matches the file up to {:?} and then diverges: the file continues {:?} but the \
+         snippet continues {:?} (both shown escaped, so every backslash is a real backslash).",
+        &prefix[tail_start..],
+        file_next,
+        snip_next
+    )
+}
+
 /// Apply replacements in order, each required to match exactly once at the moment
 /// it is applied. Pure: returns the new content plus how many edits needed their
 /// line endings retargeted, or an error naming which edit failed — so the caller
@@ -906,8 +993,9 @@ fn apply_replacements(content: &str, edits: &[(String, String)]) -> Result<(Stri
                         " The same text IS present but differs in whitespace — check for trailing spaces, tabs \
                          vs spaces, or a blank line that is not actually empty. Reading the file will not show \
                          these; copy the snippet from a narrower read, or use write_file for the whole region."
+                            .to_string()
                     } else {
-                        ""
+                        divergence_hint(&buf, old)
                     };
                     return Err(format!(
                         "'old_string' was not found{}. Nothing was written. Read the relevant lines again and copy \
@@ -1100,10 +1188,11 @@ fn get_tools(policy: ShellPolicy, depth: u8) -> Vec<Tool> {
         ),
         func(
             "search_files",
-            "Search file contents for case-insensitive substrings, returning path:line: text. \
-             'pattern' takes a single string OR an array of strings, matching any of them — search for every \
-             name you care about in ONE call rather than one call each, and prefer this over shelling out to \
-             Select-String or grep. Skips .git, target, node_modules, .venv, dist and build.".to_string(),
+            "Search file contents for case-insensitive LITERAL substrings (not regex — '|' has no meaning), \
+             returning path:line: text. 'pattern' takes a single string OR an array of strings, matching any \
+             of them — search for every name you care about in ONE call rather than one call each, and prefer \
+             this over shelling out to Select-String or grep. 'path' may be a directory to walk or a single \
+             file to search. Skips .git, target, node_modules, .venv, dist and build.".to_string(),
             serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -1114,8 +1203,8 @@ fn get_tools(policy: ShellPolicy, depth: u8) -> Vec<Tool> {
                             { "type": "array", "items": { "type": "string" } }
                         ]
                     },
-                    "path": { "type": "string", "description": "Directory to search (default current directory)" },
-                    "extension": { "type": "string", "description": "Optional file extension filter, e.g. \"rs\"" }
+                    "path": { "type": "string", "description": "Directory to walk, or a single file to search (default current directory)" },
+                    "extension": { "type": "string", "description": "Optional file extension filter, e.g. \"rs\" (ignored when 'path' is a file)" }
                 },
                 "required": ["pattern"]
             }),
@@ -1481,6 +1570,37 @@ mod batch_edit_tests {
         assert!(parse_edits(&serde_json::json!({"path": "f"})).is_err());
         assert!(parse_edits(&serde_json::json!({"path": "f", "edits": []})).is_err());
     }
+
+    /// Regression: a snippet whose backslashes were transcribed in the wrong
+    /// order (`\.\src` for `.\src`) was refused five times in a row, because the
+    /// refusal never said WHERE the mismatch began. The model re-guessed the
+    /// escaping each round instead of being shown the file's actual bytes. The
+    /// error must now pinpoint the divergence, debug-escaped so backslashes and
+    /// other invisibles are unambiguous.
+    #[test]
+    fn a_near_miss_shows_where_the_snippet_diverges() {
+        let src = "/// Key files by canonical path so `.\\src\\main.rs` stays stable\nfn f() {}\n";
+        let err = apply_replacements(
+            src,
+            &edits(&[("/// Key files by canonical path so `\\.\\src\\main.rs` stays stable", "x")]),
+        )
+        .unwrap_err();
+        assert!(err.contains("diverges"), "must locate the mismatch: {err}");
+        assert!(err.contains("the file continues"), "{err}");
+        assert!(
+            err.contains(".\\\\src\\\\main"),
+            "must show the file's continuation debug-escaped: {err}"
+        );
+    }
+
+    /// A snippet that shares nothing with the file gets the plain refusal — the
+    /// divergence hint only appears when there is a real anchor to report.
+    #[test]
+    fn a_total_miss_stays_terse() {
+        let err = apply_replacements("alpha beta\n", &edits(&[("zzz qqq", "x")])).unwrap_err();
+        assert!(err.contains("not found"), "{err}");
+        assert!(!err.contains("diverges"), "no divergence noise on a total miss: {err}");
+    }
 }
 
 #[cfg(test)]
@@ -1508,6 +1628,70 @@ mod multi_pattern_search_tests {
             .collect();
         assert!(names.contains(&"search_files".to_string()));
         assert!(!names.contains(&"run_command".to_string()));
+    }
+
+    /// Regression: a refactor campaign scoped searches to 'src/main.rs' and every
+    /// one came back "No matches" — read_dir on a file fails, and the failure was
+    /// silently swallowed. The model concluded the tool was flaky and rechecked
+    /// the same symbols five separate times. A file path must search that file.
+    #[test]
+    fn a_file_path_is_searched_as_that_file() {
+        let dir = std::env::temp_dir().join("fugue_search_file_root_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("needle.rs");
+        std::fs::write(&file, "fn unrelated() {}\nfn wanted_symbol() {}\n").unwrap();
+
+        let out = tool_search_files(&serde_json::json!({
+            "pattern": "wanted_symbol",
+            "path": file.to_string_lossy(),
+        }));
+        assert!(out.contains("wanted_symbol"), "must find the match: {out}");
+        assert!(out.contains(":2:"), "must report the line number: {out}");
+    }
+
+    /// A path that does not exist is an error, not a truthful-looking "No
+    /// matches" — silence here sends the model hunting for a search-tool bug.
+    #[test]
+    fn a_missing_path_is_an_error_not_an_empty_result() {
+        let out = tool_search_files(&serde_json::json!({
+            "pattern": "anything",
+            "path": "definitely/not/a/real/path",
+        }));
+        assert!(out.starts_with("Error"), "must refuse loudly: {out}");
+        assert!(out.contains("does not exist"), "{out}");
+    }
+
+    /// The description must say patterns are literal and that a file path is a
+    /// valid search root, so the model does not have to learn either by failing.
+    #[test]
+    fn search_description_teaches_literal_patterns_and_file_roots() {
+        let desc = get_tools(ShellPolicy::NoShell, 0)
+            .into_iter()
+            .find(|t| t.function.name == "search_files")
+            .expect("search_files is always offered")
+            .function
+            .description;
+        assert!(desc.contains("LITERAL"), "must warn patterns are not regex: {desc}");
+        assert!(desc.contains("single file"), "must offer file paths as roots: {desc}");
+    }
+
+    /// Regression: the model passed "fn alpha|fn beta" expecting regex
+    /// alternation, got "No matches", and concluded multi-pattern search was
+    /// broken. The miss message must teach that patterns are literal and that an
+    /// array is how you match any-of.
+    #[test]
+    fn a_pipe_pattern_miss_explains_literal_matching() {
+        let dir = std::env::temp_dir().join("fugue_search_pipe_hint_test");
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("code.rs"), "fn alpha() {}\nfn beta() {}\n").unwrap();
+
+        let out = tool_search_files(&serde_json::json!({
+            "pattern": "fn alpha|fn beta",
+            "path": dir.to_string_lossy(),
+        }));
+        assert!(out.contains("No matches"), "{out}");
+        assert!(out.contains("literal"), "must say matching is literal: {out}");
+        assert!(out.contains("array"), "must point at the array form: {out}");
     }
 }
 
