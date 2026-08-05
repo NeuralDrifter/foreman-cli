@@ -470,13 +470,32 @@ fn tool_list_files(args: &serde_json::Value) -> String {
     out
 }
 
+/// Patterns to search for: either `"pattern": "x"` or `"pattern": ["x", "y"]`.
+///
+/// Multi-pattern exists because searching for several names at once is the
+/// common case when tracing what a module depends on. Without it a model shells
+/// out to Select-String/grep — which costs a round trip, and is impossible at all
+/// in No-Shell mode, leaving agents with no way to search for more than one thing.
+fn search_needles(args: &serde_json::Value) -> Vec<String> {
+    match args.get("pattern") {
+        Some(serde_json::Value::String(s)) => vec![s.to_lowercase()],
+        Some(serde_json::Value::Array(a)) => a
+            .iter()
+            .filter_map(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_lowercase())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn tool_search_files(args: &serde_json::Value) -> String {
-    let Some(pattern) = args.get("pattern").and_then(|v| v.as_str()) else {
-        return "Error: 'pattern' is required".to_string();
-    };
+    let needles = search_needles(args);
+    if needles.is_empty() {
+        return "Error: 'pattern' is required (a string, or an array of strings to find any of)".to_string();
+    }
     let root = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
     let extension = args.get("extension").and_then(|v| v.as_str());
-    let needle = pattern.to_lowercase();
 
     let mut out = String::new();
     let mut hits = 0usize;
@@ -506,7 +525,8 @@ fn tool_search_files(args: &serde_json::Value) -> String {
             }
             let Ok(content) = std::fs::read_to_string(&p) else { continue };
             for (i, line) in content.lines().enumerate() {
-                if line.to_lowercase().contains(&needle) {
+                let lowered = line.to_lowercase();
+                if needles.iter().any(|n| lowered.contains(n)) {
                     out.push_str(&format!("{}:{}: {}\n", p.display(), i + 1, line.trim()));
                     hits += 1;
                     if hits >= MAX_SEARCH_RESULTS {
@@ -518,7 +538,7 @@ fn tool_search_files(args: &serde_json::Value) -> String {
     }
 
     if hits == 0 {
-        format!("No matches for '{}' under '{}'", pattern, root)
+        format!("No matches for [{}] under '{}'", needles.join(", "), root)
     } else {
         out
     }
@@ -777,21 +797,88 @@ fn tool_write_file(args: &serde_json::Value, tracker: &std::sync::Arc<std::sync:
     }
 }
 
-fn tool_edit_file(args: &serde_json::Value, tracker: &std::sync::Arc<std::sync::Mutex<FileTracker>>) -> String {
-    let (Some(path), Some(old_string)) = (
-        args.get("path").and_then(|v| v.as_str()),
-        args.get("old_string").and_then(|v| v.as_str()),
-    ) else {
-        return "Error: 'path' and 'old_string' are required".to_string();
-    };
-    let new_string = args.get("new_string").and_then(|v| v.as_str()).unwrap_or("");
+/// Read the single-edit form (`old_string`/`new_string`) or the batch form
+/// (`edits: [{old_string, new_string}, ...]`) into one list.
+fn parse_edits(args: &serde_json::Value) -> Result<Vec<(String, String)>, String> {
+    if let Some(arr) = args.get("edits").and_then(|v| v.as_array()) {
+        if arr.is_empty() {
+            return Err("'edits' must not be empty.".to_string());
+        }
+        let mut out = Vec::with_capacity(arr.len());
+        for (i, e) in arr.iter().enumerate() {
+            let Some(old) = e.get("old_string").and_then(|v| v.as_str()) else {
+                return Err(format!("edit {} of {} is missing 'old_string'.", i + 1, arr.len()));
+            };
+            let new = e.get("new_string").and_then(|v| v.as_str()).unwrap_or("");
+            out.push((old.to_string(), new.to_string()));
+        }
+        Ok(out)
+    } else if let Some(old) = args.get("old_string").and_then(|v| v.as_str()) {
+        let new = args.get("new_string").and_then(|v| v.as_str()).unwrap_or("");
+        Ok(vec![(old.to_string(), new.to_string())])
+    } else {
+        Err("'old_string' (or an 'edits' array) is required.".to_string())
+    }
+}
 
-    if old_string.is_empty() {
-        return "Error: 'old_string' must not be empty. To create a file, use write_file.".to_string();
+/// Apply replacements in order, each required to match exactly once at the moment
+/// it is applied. Pure: returns the new content or an error naming which edit
+/// failed, so the caller writes nothing unless every edit succeeded.
+///
+/// All-or-nothing matters more in a batch than in a single edit: a partially
+/// applied batch would leave the file in a state neither the model nor the user
+/// asked for, and the model would have to work out which half landed.
+fn apply_replacements(content: &str, edits: &[(String, String)]) -> Result<String, String> {
+    let mut buf = content.to_string();
+    for (i, (old, new)) in edits.iter().enumerate() {
+        let where_ = if edits.len() == 1 {
+            String::new()
+        } else {
+            format!(" (edit {} of {})", i + 1, edits.len())
+        };
+        if old.is_empty() {
+            return Err(format!(
+                "'old_string' must not be empty{}. To create a file, use write_file.",
+                where_
+            ));
+        }
+        if old == new {
+            return Err(format!(
+                "'old_string' and 'new_string' are identical{}; nothing to do.",
+                where_
+            ));
+        }
+        match buf.matches(old.as_str()).count() {
+            0 => {
+                return Err(format!(
+                    "'old_string' was not found{}. Nothing was written. Read the relevant lines again and copy \
+                     the snippet exactly, including indentation and line breaks. In a batch, each edit is matched \
+                     against the text as left by the edits before it.",
+                    where_
+                ))
+            }
+            1 => {}
+            n => {
+                return Err(format!(
+                    "'old_string' appears {} times{}, so the intended location is ambiguous. Nothing was written. \
+                     Extend the snippet with surrounding lines until it identifies exactly one place.",
+                    n, where_
+                ))
+            }
+        }
+        buf = buf.replacen(old.as_str(), new.as_str(), 1);
     }
-    if old_string == new_string {
-        return "Error: 'old_string' and 'new_string' are identical; nothing to do.".to_string();
-    }
+    Ok(buf)
+}
+
+fn tool_edit_file(args: &serde_json::Value, tracker: &std::sync::Arc<std::sync::Mutex<FileTracker>>) -> String {
+    let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
+        return "Error: 'path' is required".to_string();
+    };
+    let edits = match parse_edits(args) {
+        Ok(e) => e,
+        Err(e) => return format!("Error: {}", e),
+    };
 
     let current = match std::fs::read_to_string(path) {
         Ok(c) => c,
@@ -805,23 +892,10 @@ fn tool_edit_file(args: &serde_json::Value, tracker: &std::sync::Arc<std::sync::
         }
     }
 
-    let hits = current.matches(old_string).count();
-    if hits == 0 {
-        return format!(
-            "REFUSED: 'old_string' was not found in '{}'. Nothing was written. Read the relevant lines again \
-             and copy the snippet exactly, including indentation and line breaks.",
-            path
-        );
-    }
-    if hits > 1 {
-        return format!(
-            "REFUSED: 'old_string' appears {} times in '{}', so the intended location is ambiguous. Nothing was \
-             written. Extend the snippet with surrounding lines until it identifies exactly one place.",
-            hits, path
-        );
-    }
-
-    let updated = current.replacen(old_string, new_string, 1);
+    let updated = match apply_replacements(&current, &edits) {
+        Ok(u) => u,
+        Err(e) => return format!("REFUSED in '{}': {} No part of the batch was applied.", path, e),
+    };
     let note = match backup_file(path, &current) {
         Some(p) => format!(" Previous content backed up to {}.", p.display()),
         None => " WARNING: could not write a backup of the previous content.".to_string(),
@@ -836,8 +910,13 @@ fn tool_edit_file(args: &serde_json::Value, tracker: &std::sync::Arc<std::sync::
             let before = current.lines().count();
             let after = updated.lines().count();
             format!(
-                "Edited {}: replaced 1 occurrence ({} lines -> {} lines).{}",
-                path, before, after, note
+                "Edited {}: applied {} edit{} ({} lines -> {} lines).{}",
+                path,
+                edits.len(),
+                if edits.len() == 1 { "" } else { "s" },
+                before,
+                after,
+                note
             )
         }
         Err(e) => format!("Error writing '{}': {}", path, e),
@@ -884,12 +963,21 @@ fn get_tools(policy: ShellPolicy, depth: u8) -> Vec<Tool> {
     // restriction that isn't enforced would invite careless use of real URLs and
     // real data on the assumption something would catch it.
     // (NoShell needs no note here: the tool is not offered at all.)
-    let run_command_desc =
-        "Run a shell command via PowerShell. NOTE: commands are not filtered or sandboxed — \
+    let run_command_desc = format!(
+        "Run a shell command via Windows PowerShell 5.1. NOTE: commands are not filtered or sandboxed — \
          whatever you run has the same access to the filesystem and the network as the user does. \
          Treat network access, package installs and remote git operations as ordinary actions the \
-         user is trusting you with, not as things something else will stop."
-            .to_string();
+         user is trusting you with, not as things something else will stop. \
+         SHELL DIALECT: `&&` and `||` are parse errors in this shell — chain with `;`, or use `if ($?) {{ ... }}` \
+         when the second command must only run on success. The working directory persists between calls, so \
+         there is no need to `cd` to the project first. \
+         OUTPUT: results are already capped at {} characters, so do NOT pipe through `Select-Object -First N`, \
+         `head` or `tail` to keep them short. Head-truncating a compiler or test run hides most of the failures \
+         and makes you fix them one at a time across many rebuilds. To keep build output small, ask the tool for \
+         a compact form instead — e.g. `cargo build --message-format=short` prints one line per error, so you \
+         see the whole list at once and can fix it in a single pass.",
+        TOOL_OUTPUT_LIMIT
+    );
 
     let func = |name: &str, description: String, parameters: serde_json::Value| Tool {
         tool_type: "function".to_string(),
@@ -928,12 +1016,20 @@ fn get_tools(policy: ShellPolicy, depth: u8) -> Vec<Tool> {
         ),
         func(
             "search_files",
-            "Search file contents for a case-insensitive substring, returning path:line: text. \
-             Skips .git, target, node_modules, .venv, dist and build.".to_string(),
+            "Search file contents for case-insensitive substrings, returning path:line: text. \
+             'pattern' takes a single string OR an array of strings, matching any of them — search for every \
+             name you care about in ONE call rather than one call each, and prefer this over shelling out to \
+             Select-String or grep. Skips .git, target, node_modules, .venv, dist and build.".to_string(),
             serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "pattern": { "type": "string", "description": "Substring to find (case-insensitive)" },
+                    "pattern": {
+                        "description": "Substring to find, or an array of substrings to find any of (case-insensitive)",
+                        "oneOf": [
+                            { "type": "string" },
+                            { "type": "array", "items": { "type": "string" } }
+                        ]
+                    },
                     "path": { "type": "string", "description": "Directory to search (default current directory)" },
                     "extension": { "type": "string", "description": "Optional file extension filter, e.g. \"rs\"" }
                 },
@@ -942,19 +1038,35 @@ fn get_tools(policy: ShellPolicy, depth: u8) -> Vec<Tool> {
         ),
         func(
             "edit_file",
-            "PREFERRED way to change an existing file: replace one exact snippet with another. \
-             old_string must match the file byte-for-byte including indentation, and must appear exactly \
-             once — extend it with surrounding lines if it is ambiguous. Read the file first. \
-             Use this rather than write_file for edits, because it cannot disturb the rest of the file. \
-             Requires user approval.".to_string(),
+            "PREFERRED way to change an existing file: replace exact snippets with new text. Each old_string must \
+             match the file byte-for-byte including indentation, and must appear exactly once — extend it with \
+             surrounding lines if it is ambiguous. Read the file first. Use this rather than write_file for edits, \
+             because it cannot disturb the rest of the file. \
+             BATCH YOUR EDITS: pass an 'edits' array to make several changes to one file in a single call. When a \
+             build reports many errors in the same file (private fields, missing imports, renamed symbols), fix them \
+             all in ONE call and then rebuild — fixing one, rebuilding, fixing the next wastes most of the work. \
+             The batch is all-or-nothing: if any edit fails to match, nothing is written and the failing edit is \
+             named. Requires user approval.".to_string(),
             serde_json::json!({
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
-                    "old_string": { "type": "string", "description": "Exact existing text to replace; must occur exactly once" },
-                    "new_string": { "type": "string", "description": "Replacement text (empty string deletes the snippet)" }
+                    "edits": {
+                        "type": "array",
+                        "description": "Preferred for 2+ changes to this file. Applied in order; each matched against the text left by the previous ones.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "old_string": { "type": "string", "description": "Exact existing text to replace; must occur exactly once" },
+                                "new_string": { "type": "string", "description": "Replacement text (empty string deletes the snippet)" }
+                            },
+                            "required": ["old_string", "new_string"]
+                        }
+                    },
+                    "old_string": { "type": "string", "description": "Single-edit form. Exact existing text to replace; must occur exactly once" },
+                    "new_string": { "type": "string", "description": "Single-edit form. Replacement text (empty string deletes the snippet)" }
                 },
-                "required": ["path", "old_string", "new_string"]
+                "required": ["path"]
             }),
         ),
         func(
@@ -1138,6 +1250,132 @@ mod tool_surface_tests {
         for policy in [ShellPolicy::Unrestricted, ShellPolicy::NoShell] {
             assert!(tool_names(policy).contains(&"edit_file".to_string()));
         }
+    }
+
+    /// The shell description must warn against the self-truncation that turns one
+    /// fix-up pass into many rebuilds, and against `&&`, which this shell rejects.
+    #[test]
+    fn shell_description_warns_about_truncation_and_dialect() {
+        let desc = get_tools(ShellPolicy::Unrestricted, 0)
+            .into_iter()
+            .find(|t| t.function.name == "run_command")
+            .expect("run_command offered when unrestricted")
+            .function
+            .description;
+        assert!(desc.contains("`&&`"), "must warn that && is a parse error: {desc}");
+        assert!(desc.contains("Select-Object -First"), "must warn against head-truncating output");
+        assert!(desc.contains("message-format=short"), "must offer a compact alternative");
+    }
+
+    /// Batching is the biggest measured win, so the description has to ask for it.
+    #[test]
+    fn edit_description_asks_for_batching() {
+        let desc = get_tools(ShellPolicy::NoShell, 0)
+            .into_iter()
+            .find(|t| t.function.name == "edit_file")
+            .expect("edit_file offered")
+            .function
+            .description;
+        assert!(desc.contains("BATCH YOUR EDITS"), "must ask for batched edits: {desc}");
+        assert!(desc.contains("all-or-nothing"), "must state the failure semantics");
+    }
+}
+
+#[cfg(test)]
+mod batch_edit_tests {
+    use super::*;
+
+    fn edits(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs.iter().map(|(o, n)| (o.to_string(), n.to_string())).collect()
+    }
+
+    #[test]
+    fn single_edit_still_works() {
+        let out = apply_replacements("hello world", &edits(&[("world", "there")])).unwrap();
+        assert_eq!(out, "hello there");
+    }
+
+    /// The case the campaign hit over and over: several private fields in one file.
+    #[test]
+    fn several_edits_apply_in_one_pass() {
+        let src = "struct A { x: u8, y: u8, z: u8 }";
+        let out = apply_replacements(
+            src,
+            &edits(&[("x: u8", "pub x: u8"), ("y: u8", "pub y: u8"), ("z: u8", "pub z: u8")]),
+        )
+        .unwrap();
+        assert_eq!(out, "struct A { pub x: u8, pub y: u8, pub z: u8 }");
+    }
+
+    /// All-or-nothing: a bad edit anywhere in the batch discards the whole thing,
+    /// so the file never lands in a half-applied state.
+    #[test]
+    fn one_bad_edit_discards_the_whole_batch() {
+        let src = "alpha beta gamma";
+        let err = apply_replacements(
+            src,
+            &edits(&[("alpha", "ALPHA"), ("nonexistent", "x"), ("gamma", "GAMMA")]),
+        )
+        .unwrap_err();
+        assert!(err.contains("edit 2 of 3"), "must name the failing edit: {err}");
+        assert!(err.contains("not found"), "{err}");
+    }
+
+    #[test]
+    fn ambiguous_edit_is_refused_with_its_position() {
+        let err = apply_replacements("dup dup", &edits(&[("dup", "one")])).unwrap_err();
+        assert!(err.contains("appears 2 times"), "{err}");
+    }
+
+    /// Each edit sees the text left by the previous ones, so an edit can target
+    /// something an earlier edit created.
+    #[test]
+    fn later_edits_see_earlier_results() {
+        let out = apply_replacements("a", &edits(&[("a", "b"), ("b", "c")])).unwrap();
+        assert_eq!(out, "c");
+    }
+
+    #[test]
+    fn both_argument_forms_parse() {
+        let single = serde_json::json!({"path": "f", "old_string": "a", "new_string": "b"});
+        assert_eq!(parse_edits(&single).unwrap(), edits(&[("a", "b")]));
+
+        let batch = serde_json::json!({
+            "path": "f",
+            "edits": [{"old_string": "a", "new_string": "b"}, {"old_string": "c", "new_string": "d"}]
+        });
+        assert_eq!(parse_edits(&batch).unwrap(), edits(&[("a", "b"), ("c", "d")]));
+
+        assert!(parse_edits(&serde_json::json!({"path": "f"})).is_err());
+        assert!(parse_edits(&serde_json::json!({"path": "f", "edits": []})).is_err());
+    }
+}
+
+#[cfg(test)]
+mod multi_pattern_search_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_a_single_pattern_or_an_array() {
+        assert_eq!(search_needles(&serde_json::json!({"pattern": "Foo"})), vec!["foo"]);
+        assert_eq!(
+            search_needles(&serde_json::json!({"pattern": ["Foo", "BAR"]})),
+            vec!["foo", "bar"]
+        );
+        assert!(search_needles(&serde_json::json!({})).is_empty());
+        assert!(search_needles(&serde_json::json!({"pattern": []})).is_empty());
+    }
+
+    /// Multi-pattern is what let the model stop shelling out to Select-String —
+    /// which it could not do at all in No-Shell mode.
+    #[test]
+    fn search_is_available_without_a_shell() {
+        let names: Vec<String> = get_tools(ShellPolicy::NoShell, 0)
+            .into_iter()
+            .map(|t| t.function.name)
+            .collect();
+        assert!(names.contains(&"search_files".to_string()));
+        assert!(!names.contains(&"run_command".to_string()));
     }
 }
 
@@ -1665,12 +1903,26 @@ fn fetch_llm_response(
                                                     args.get("path").and_then(|v| v.as_str()).unwrap_or("?"),
                                                     args.get("content").and_then(|v| v.as_str()).map(|c| c.len()).unwrap_or(0)
                                                 ),
-                                                "edit_file" => format!(
-                                                    "edit_file: {} (replace {} bytes with {} bytes)",
-                                                    args.get("path").and_then(|v| v.as_str()).unwrap_or("?"),
-                                                    args.get("old_string").and_then(|v| v.as_str()).map(|c| c.len()).unwrap_or(0),
-                                                    args.get("new_string").and_then(|v| v.as_str()).map(|c| c.len()).unwrap_or(0)
-                                                ),
+                                                // A batch must not be summarised as one edit: the user is
+                                                // approving every change in it, so the count is the point.
+                                                "edit_file" => {
+                                                    let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("?");
+                                                    match parse_edits(&args) {
+                                                        Ok(edits) if edits.len() == 1 => format!(
+                                                            "edit_file: {} (replace {} bytes with {} bytes)",
+                                                            path, edits[0].0.len(), edits[0].1.len()
+                                                        ),
+                                                        Ok(edits) => {
+                                                            let old: usize = edits.iter().map(|(o, _)| o.len()).sum();
+                                                            let new: usize = edits.iter().map(|(_, n)| n.len()).sum();
+                                                            format!(
+                                                                "edit_file: {} ({} edits, replace {} bytes with {} bytes)",
+                                                                path, edits.len(), old, new
+                                                            )
+                                                        }
+                                                        Err(e) => format!("edit_file: {} (malformed: {})", path, e),
+                                                    }
+                                                }
                                                 "move_path" => format!(
                                                     "move_path: {} -> {}",
                                                     args.get("from").and_then(|v| v.as_str()).unwrap_or("?"),
@@ -1916,10 +2168,19 @@ fn fetch_llm_response(
                                         tool_output = "Unknown tool".to_string();
                                     }
                                     
-                                    // Truncate huge outputs to save context window
-                                    if tool_output.len() > 40000 {
-                                        tool_output.truncate(40000);
-                                        tool_output.push_str("\n...[TRUNCATED. File too large or command output too long. Use read_file with start_line and end_line for files!]");
+                                    // Truncate huge outputs to save context window. The note says how to
+                                    // get less output rather than just that there was too much, because
+                                    // the alternative a model reaches for on its own — piping through
+                                    // `Select-Object -First N` — hides the tail of a compiler's error
+                                    // list and turns one fix-up pass into many.
+                                    if tool_output.len() > TOOL_OUTPUT_LIMIT {
+                                        tool_output.truncate(TOOL_OUTPUT_LIMIT);
+                                        tool_output.push_str(
+                                            "\n...[TRUNCATED at the output limit. Do not re-run this piped through \
+                                             Select-Object/head/tail — that hides whatever came last. Instead ask for \
+                                             less: read_file with start_line/end_line, search_files with an array of \
+                                             patterns, or a compact tool format such as `cargo build --message-format=short`.]",
+                                        );
                                     }
 
                                     let tool_msg = ChatMessage {
