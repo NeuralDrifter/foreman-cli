@@ -332,12 +332,16 @@ Prefer one command per call. It makes failures attributable to a single operatio
 
 ### Non-interactive constraints
 
-Anything that opens an editor or prompts will hang:
+Anything that opens an editor, a pager, a browser, or a prompt will hang or escape the session:
 
 - Use `git commit -m "..."`, never bare `git commit`.
 - No `rebase -i`, `add -i`, `add -p`.
-- For a multi-line commit message, write it to a file and use `git commit -F <file>` — this also avoids shell quoting mangling the message.
+- For a multi-line commit message, write it to a file and use `git commit -F <file>` — this also avoids shell quoting mangling the message. (A backtick or `$` in a message can be eaten by the shell before git sees it.)
+- **Do not run `git <subcommand> --help` or `git help <subcommand>`.** On Git for Windows these open the bundled HTML documentation **in the user's web browser** — one tab per call, on their screen, for output you never receive. To check whether a subcommand exists, use `git help -a`, which lists them all to stdout. To see usage, run the subcommand with a deliberately invalid flag; git prints the synopsis to stderr.
+- Long output may invoke a pager and stall. `git --no-pager <cmd>`, or `git -c core.pager=cat <cmd>`, avoids it.
 - Credential prompts cannot be answered. If a remote operation needs auth, say so rather than retrying.
+
+**When verifying anything, make sure the test can actually fail.** A check like `if ($LASTEXITCODE -eq 0 -or $output)` is true whenever the command printed anything at all, so it reports success for a command that does not exist. Include a case you know should fail and confirm it does — otherwise you have written a test that only ever agrees with you.
 
 ---
 
@@ -382,6 +386,8 @@ Now every later step has a floor. If a change goes wrong, `git checkout -- <path
 | Need file content from a past commit | `git checkout <commit> -- <path>`, never `git show` through a shell variable |
 | Commit message needs multiple lines | Write it to a file, `git commit -F <file>` |
 | Command wants an editor or a prompt | Use the non-interactive form; never leave it hanging |
+| Need to know whether a subcommand exists | `git help -a`; never `git <cmd> --help`, which opens a browser tab on Windows |
+| A verification check that cannot fail | Add a case that should fail and confirm it does, before trusting the passes |
 | Secret was committed but not pushed | Remove it, `git commit --amend`, verify with `git show` |
 | Secret was committed and pushed | Treat it as compromised: rotate it. Say so plainly |
 | Unrelated changes in one commit | Stage paths separately and make two commits |
