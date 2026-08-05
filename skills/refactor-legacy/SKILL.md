@@ -187,7 +187,9 @@ Relocation converts implicit same-module access into an explicit interface. Ever
 
 **How you find out decides how you verify.** A compiler that refuses the build hands you the complete list for free: fix exactly what it names and nothing more. Where nothing checks — dynamic languages, reflection, string-keyed DI, runtime templates, config-driven wiring — the build and the unit tests can both pass while a moved function references a name that never arrived, or while a registry still points somewhere else. There, green is not evidence: exercise the moved code through a path that actually runs it, and grep the codebase (and the config) for the old module's name before calling the move done.
 
-**Grant the narrowest visibility that works.** Under a wall of privacy errors the reflex is to make everything public, which produces modules with no encapsulation — the boundary you were trying to repair, erased at the moment you drew it. Widen one item at a time; a caller reaching for a field is usually a caller that wants a method.
+**Fix the whole error list in one pass, then rebuild once.** The build reports every error it found — that output is the complete to-do list for this move. Read all of it, make every fix in a single batched edit, rebuild once. Fixing one, rebuilding, fixing the next turns a twenty-error move into six rebuild cycles. Two habits cause it: **head-truncating compiler output** (`| head -40`, `| Select-Object -First 40`), which hides most of the list behind the few errors that fit and makes you rediscover them; and making one edit per call when the editor offers a batch form. Ask the toolchain for a compact one-line-per-error format instead, and batch the edits.
+
+**Grant the narrowest visibility that works.** Under a wall of privacy errors the reflex is to make everything public, which produces modules with no encapsulation — the boundary you were trying to repair, erased at the moment you drew it. Decide the narrowest workable visibility *per item* — a judgement about each name, not a reason to rebuild between fixes; make the decisions, then apply them together. A caller reaching for a field is usually a caller that wants a method.
 
 **Discoveries go in the plan file, not the diff.** Bugs found: noted, not fixed. Better design spotted: plan file updated with a written reason, then continue. Silent divergence between plan and reality is how campaigns rot.
 
@@ -321,8 +323,9 @@ function generate_report(kind, data):
 | External system's types leak everywhere | `anti-corruption-layer` |
 | Duplicate variants behave differently | Choose canonical behavior deliberately, note in plan file, test it |
 | A move keeps breaking | Revert; find the hidden coupling; add a preparatory move |
-| Build fails on privacy/imports right after a move | Expected — fix exactly what the compiler names, one item at a time, before committing |
-| Tempted to make everything public to clear the errors | Widen one item at a time, or you erase the boundary you just drew |
+| Build fails on privacy/imports right after a move | Expected — read the whole list, fix all of it in one batched edit, rebuild once |
+| Tempted to truncate build output to keep it short | Never head-truncate errors; ask for a compact one-line-per-error format instead |
+| Tempted to make everything public to clear the errors | Choose narrowest-workable per item, then apply the decisions together |
 | Language has no compile-time check (dynamic, reflection, string-keyed DI) | Green isn't evidence — run the moved code through a real path, and grep config for the old location |
 | Moved code builds but is never reached | A registry still points at the old location: DI container, route table, plugin list, serialization map |
 | Found a bug mid-move | Note in plan file; fix in a separate change |

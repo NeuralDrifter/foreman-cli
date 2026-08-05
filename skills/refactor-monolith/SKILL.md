@@ -200,7 +200,11 @@ Extraction converts implicit same-file access into an explicit interface. Everyt
 
 **How you find out decides how you verify.** A compiler that refuses the build hands you the complete list for free: fix exactly what it names and nothing more. Where nothing checks — dynamic languages, reflection, dependency injection by string name, templates resolved at runtime — the build *and* the unit tests can pass while a moved function references a name that never arrived. There, green is not evidence. Exercise the moved code through a path that actually runs it before you commit the move.
 
-**Grant the narrowest visibility that works.** Faced with a wall of privacy errors the reflex is to make everything public, which leaves you with a module that has no encapsulation — most of the value of the move, gone. Widen one item at a time. If a caller needs a field, ask whether it should be calling a method instead; the errors are a free design review of the interface you just created.
+**Fix the whole error list in one pass, then rebuild once.** The build reports every error it found, so treat that output as the complete to-do list for this move: read all of it, make every fix in a single batched edit, and only then rebuild. Fixing one error, rebuilding, fixing the next is the most expensive way to do this and it is the default trap — a twenty-error move becomes six rebuild cycles instead of one.
+
+Two things make the trap easy to fall into. First, **never head-truncate compiler output** (`| head -40`, `| Select-Object -First 40`): errors carry several lines of context each, so the first N lines show you a quarter of them and hide the rest, and you will "discover" the same failures repeatedly. Ask the toolchain for a compact form instead — most compilers have one that prints a line per error. Second, **use your editor's batch form** if it has one, so twenty fixes are one call rather than twenty.
+
+**Grant the narrowest visibility that works.** Faced with a wall of privacy errors the reflex is to make everything public, which leaves you with a module that has no encapsulation — most of the value of the move, gone. Decide the narrowest workable visibility *per item* — that is a judgement about each name, not a reason to rebuild between fixes; make all those decisions, then apply them together. If a caller needs a field, ask whether it should be calling a method instead; the errors are a free design review of the interface you just created.
 
 **Discoveries during extraction** go in the plan file, not in the diff. Found a bug? Note it. See a better structure than the design? Update the design in the plan file — with a written reason — then continue. Silent divergence between plan and reality is how campaigns rot.
 
@@ -326,8 +330,9 @@ module storage: save_session(state) -> ...                          [green, comm
 | No tests and no easy way to add them | Golden-master at the entry points; smaller moves; never "skip the net" |
 | Tests already failing before you start | Record as baseline; add no new failures; don't fix during the campaign |
 | A move keeps breaking the build | Revert; find the hidden coupling; add a preparatory move (`parameterize-globals`, `lift-shared-state`) |
-| Build fails on privacy/imports right after a move | Expected — fix exactly what the compiler names, one item at a time, before committing |
-| Tempted to make everything public to clear the errors | Widen one item at a time; a caller reaching for a field usually wants a method |
+| Build fails on privacy/imports right after a move | Expected — read the whole list, fix all of it in one batched edit, rebuild once |
+| Tempted to truncate build output to keep it short | Never head-truncate errors; ask for a compact one-line-per-error format instead |
+| Tempted to make everything public to clear the errors | Choose narrowest-workable per item, then apply the decisions together |
 | Language has no compile-time check (dynamic, reflection, string-keyed DI) | Green isn't evidence — run the moved code through a real path before committing |
 | Build reports the entry point missing | The move was too coarse; revert and take a smaller slice |
 | Two regions share mutable state | `lift-shared-state` before separating them |
