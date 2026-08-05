@@ -821,15 +821,59 @@ fn parse_edits(args: &serde_json::Value) -> Result<Vec<(String, String)>, String
     }
 }
 
+/// Rewrite a snippet's line endings to match the convention `buf` actually uses.
+///
+/// Line endings are not semantic content and a model cannot see them: `read_file`
+/// renders a `\r` invisibly, so an LF snippet matched against a CRLF file fails
+/// for no visible reason. Observed in the wild: a shell command rewrote a source
+/// file from LF to CRLF, after which every multi-line edit failed and the model
+/// retried the identical edit four times, reading output that looked correct each
+/// time. Translating instead of refusing removes a whole class of unfixable loop.
+fn retarget_line_endings(buf: &str, snippet: &str) -> Option<String> {
+    let buf_is_crlf = buf.contains("\r\n");
+    let snippet_is_crlf = snippet.contains("\r\n");
+    if buf_is_crlf == snippet_is_crlf {
+        return None;
+    }
+    Some(if buf_is_crlf {
+        snippet.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        snippet.replace("\r\n", "\n")
+    })
+}
+
+/// True when the two texts differ only in whitespace. Used to explain a miss the
+/// model would otherwise be unable to see.
+fn same_ignoring_whitespace(a: &str, b: &str) -> bool {
+    a.split_whitespace().eq(b.split_whitespace())
+}
+
+/// Does `old` appear in `buf` if trailing whitespace per line is ignored? Only
+/// used for diagnostics — never to decide what gets written.
+fn matches_but_for_whitespace(buf: &str, old: &str) -> bool {
+    if old.trim().is_empty() {
+        return false;
+    }
+    let window = old.lines().count().max(1);
+    let lines: Vec<&str> = buf.lines().collect();
+    if window > lines.len() {
+        return false;
+    }
+    (0..=lines.len() - window).any(|i| same_ignoring_whitespace(&lines[i..i + window].join("\n"), old))
+}
+
 /// Apply replacements in order, each required to match exactly once at the moment
-/// it is applied. Pure: returns the new content or an error naming which edit
-/// failed, so the caller writes nothing unless every edit succeeded.
+/// it is applied. Pure: returns the new content plus how many edits needed their
+/// line endings retargeted, or an error naming which edit failed — so the caller
+/// writes nothing unless every edit succeeded.
 ///
 /// All-or-nothing matters more in a batch than in a single edit: a partially
 /// applied batch would leave the file in a state neither the model nor the user
 /// asked for, and the model would have to work out which half landed.
-fn apply_replacements(content: &str, edits: &[(String, String)]) -> Result<String, String> {
+fn apply_replacements(content: &str, edits: &[(String, String)]) -> Result<(String, usize), String> {
     let mut buf = content.to_string();
+    let mut retargeted = 0usize;
+
     for (i, (old, new)) in edits.iter().enumerate() {
         let where_ = if edits.len() == 1 {
             String::new()
@@ -848,16 +892,31 @@ fn apply_replacements(content: &str, edits: &[(String, String)]) -> Result<Strin
                 where_
             ));
         }
-        match buf.matches(old.as_str()).count() {
-            0 => {
-                return Err(format!(
-                    "'old_string' was not found{}. Nothing was written. Read the relevant lines again and copy \
-                     the snippet exactly, including indentation and line breaks. In a batch, each edit is matched \
-                     against the text as left by the edits before it.",
-                    where_
-                ))
-            }
-            1 => {}
+
+        // Prefer an exact match; fall back to the file's own line-ending style.
+        let (needle, replacement, translated) = match buf.matches(old.as_str()).count() {
+            1 => (old.clone(), new.clone(), false),
+            0 => match retarget_line_endings(&buf, old) {
+                Some(alt) if buf.matches(alt.as_str()).count() == 1 => {
+                    let new_alt = retarget_line_endings(&buf, new).unwrap_or_else(|| new.clone());
+                    (alt, new_alt, true)
+                }
+                _ => {
+                    let hint = if matches_but_for_whitespace(&buf, old) {
+                        " The same text IS present but differs in whitespace — check for trailing spaces, tabs \
+                         vs spaces, or a blank line that is not actually empty. Reading the file will not show \
+                         these; copy the snippet from a narrower read, or use write_file for the whole region."
+                    } else {
+                        ""
+                    };
+                    return Err(format!(
+                        "'old_string' was not found{}. Nothing was written. Read the relevant lines again and copy \
+                         the snippet exactly, including indentation and line breaks. In a batch, each edit is \
+                         matched against the text as left by the edits before it.{}",
+                        where_, hint
+                    ));
+                }
+            },
             n => {
                 return Err(format!(
                     "'old_string' appears {} times{}, so the intended location is ambiguous. Nothing was written. \
@@ -865,10 +924,14 @@ fn apply_replacements(content: &str, edits: &[(String, String)]) -> Result<Strin
                     n, where_
                 ))
             }
+        };
+
+        if translated {
+            retargeted += 1;
         }
-        buf = buf.replacen(old.as_str(), new.as_str(), 1);
+        buf = buf.replacen(needle.as_str(), replacement.as_str(), 1);
     }
-    Ok(buf)
+    Ok((buf, retargeted))
 }
 
 fn tool_edit_file(args: &serde_json::Value, tracker: &std::sync::Arc<std::sync::Mutex<FileTracker>>) -> String {
@@ -892,7 +955,7 @@ fn tool_edit_file(args: &serde_json::Value, tracker: &std::sync::Arc<std::sync::
         }
     }
 
-    let updated = match apply_replacements(&current, &edits) {
+    let (updated, retargeted) = match apply_replacements(&current, &edits) {
         Ok(u) => u,
         Err(e) => return format!("REFUSED in '{}': {} No part of the batch was applied.", path, e),
     };
@@ -909,14 +972,29 @@ fn tool_edit_file(args: &serde_json::Value, tracker: &std::sync::Arc<std::sync::
             }
             let before = current.lines().count();
             let after = updated.lines().count();
+            // Say so when endings were translated: the file's convention differs
+            // from what was sent, which usually means something rewrote the file
+            // through a shell and the model's picture of it is subtly wrong.
+            let ending_note = if retargeted > 0 {
+                format!(
+                    " NOTE: {} of your snippets used different line endings from this file (it uses {}); \
+                     they were matched against the file's own convention. Something has probably rewritten \
+                     this file through the shell — prefer read_file/write_file/edit_file for source files.",
+                    retargeted,
+                    if current.contains("\r\n") { "CRLF" } else { "LF" }
+                )
+            } else {
+                String::new()
+            };
             format!(
-                "Edited {}: applied {} edit{} ({} lines -> {} lines).{}",
+                "Edited {}: applied {} edit{} ({} lines -> {} lines).{}{}",
                 path,
                 edits.len(),
                 if edits.len() == 1 { "" } else { "s" },
                 before,
                 after,
-                note
+                note,
+                ending_note
             )
         }
         Err(e) => format!("Error writing '{}': {}", path, e),
@@ -971,6 +1049,12 @@ fn get_tools(policy: ShellPolicy, depth: u8) -> Vec<Tool> {
          SHELL DIALECT: `&&` and `||` are parse errors in this shell — chain with `;`, or use `if ($?) {{ ... }}` \
          when the second command must only run on success. The working directory persists between calls, so \
          there is no need to `cd` to the project first. \
+         DO NOT REWRITE SOURCE FILES THROUGH THIS SHELL. Splitting, joining or re-writing a file with \
+         Get-Content/Set-Content/Out-File or `-split` silently changes its line endings (usually LF to CRLF) and \
+         may change its encoding. Nothing will look wrong — `\\r` is invisible in file listings — but afterwards \
+         every multi-line edit_file snippet stops matching, and you will retry identical edits without being able \
+         to see why. Use read_file, write_file and edit_file to change files; keep the shell for building, testing, \
+         git and inspection. \
          OUTPUT: results are already capped at {} characters, so do NOT pipe through `Select-Object -First N`, \
          `head` or `tail` to keep them short. Head-truncating a compiler or test run hides most of the failures \
          and makes you fix them one at a time across many rebuilds. To keep build output small, ask the tool for \
@@ -1265,6 +1349,10 @@ mod tool_surface_tests {
         assert!(desc.contains("`&&`"), "must warn that && is a parse error: {desc}");
         assert!(desc.contains("Select-Object -First"), "must warn against head-truncating output");
         assert!(desc.contains("message-format=short"), "must offer a compact alternative");
+        assert!(
+            desc.contains("DO NOT REWRITE SOURCE FILES THROUGH THIS SHELL"),
+            "must warn that shell file surgery mangles line endings: {desc}",
+        );
     }
 
     /// Batching is the biggest measured win, so the description has to ask for it.
@@ -1291,15 +1379,16 @@ mod batch_edit_tests {
 
     #[test]
     fn single_edit_still_works() {
-        let out = apply_replacements("hello world", &edits(&[("world", "there")])).unwrap();
+        let (out, retargeted) = apply_replacements("hello world", &edits(&[("world", "there")])).unwrap();
         assert_eq!(out, "hello there");
+        assert_eq!(retargeted, 0);
     }
 
     /// The case the campaign hit over and over: several private fields in one file.
     #[test]
     fn several_edits_apply_in_one_pass() {
         let src = "struct A { x: u8, y: u8, z: u8 }";
-        let out = apply_replacements(
+        let (out, _) = apply_replacements(
             src,
             &edits(&[("x: u8", "pub x: u8"), ("y: u8", "pub y: u8"), ("z: u8", "pub z: u8")]),
         )
@@ -1331,8 +1420,51 @@ mod batch_edit_tests {
     /// something an earlier edit created.
     #[test]
     fn later_edits_see_earlier_results() {
-        let out = apply_replacements("a", &edits(&[("a", "b"), ("b", "c")])).unwrap();
+        let (out, _) = apply_replacements("a", &edits(&[("a", "b"), ("b", "c")])).unwrap();
         assert_eq!(out, "c");
+    }
+
+    /// Regression: a shell command rewrote a source file LF -> CRLF, after which
+    /// every multi-line edit failed. `\r` is invisible in read_file output, so the
+    /// model retried the identical edit four times and had to be stopped by hand.
+    /// A snippet that matches once under the file's own convention now applies.
+    #[test]
+    fn lf_snippet_applies_to_a_crlf_file() {
+        let file = "mod domain;\r\n\r\nuse crate::domain::*;\r\nuse std::io;\r\n";
+        let (out, retargeted) = apply_replacements(
+            file,
+            &edits(&[("mod domain;\n\nuse crate::domain::*;", "mod domain;\nmod tools;\n\nuse crate::domain::*;")]),
+        )
+        .unwrap();
+        assert_eq!(retargeted, 1, "should report that endings were retargeted");
+        assert!(out.contains("mod tools;"), "the edit landed: {out:?}");
+        assert!(!out.contains('\n') || out.contains("\r\n"), "file stays CRLF: {out:?}");
+        assert!(!out.replace("\r\n", "").contains('\n'), "no stray bare LF introduced: {out:?}");
+    }
+
+    /// And the reverse, so a CRLF snippet works against an LF file.
+    #[test]
+    fn crlf_snippet_applies_to_an_lf_file() {
+        let (out, retargeted) =
+            apply_replacements("a\nb\n", &edits(&[("a\r\nb", "a\r\nX\r\nb")])).unwrap();
+        assert_eq!(retargeted, 1);
+        assert_eq!(out, "a\nX\nb\n");
+    }
+
+    /// A genuine miss must stay a miss — translation must not invent matches.
+    #[test]
+    fn line_ending_tolerance_does_not_invent_matches() {
+        let err = apply_replacements("a\r\nb\r\n", &edits(&[("totally\nabsent", "x")])).unwrap_err();
+        assert!(err.contains("not found"), "{err}");
+    }
+
+    /// Whitespace-only differences are diagnosed rather than silently accepted,
+    /// because they are equally invisible to the model but not safe to guess at.
+    #[test]
+    fn whitespace_near_miss_is_explained() {
+        let err = apply_replacements("let x = 1;\n    \nlet y = 2;\n", &edits(&[("let x = 1;\n\nlet y = 2;", "z")]))
+            .unwrap_err();
+        assert!(err.contains("differs in whitespace"), "must explain the invisible difference: {err}");
     }
 
     #[test]
