@@ -175,6 +175,18 @@ If step 3 or 4 fails and the cause isn't an obvious wiring slip, **revert and sp
 
 **Migrating many call sites:** never all at once when the count is large. Route a few callers to the new path, green, commit; repeat. The half-migrated state is fine — that's what the parallel path is for — but it must be *visibly* half-migrated: the plan file says how many callers remain.
 
+### What breaks when code crosses a module boundary
+
+Relocation converts implicit same-module access into an explicit interface. Everything the moved code *offers* needs a deliberate decision about who may touch it, and everything it *used* must travel with it or be imported. Expect all three on almost every move:
+
+- **Visibility.** What was reachable because it shared a module is not reachable across the new boundary. Languages that default to private make you say so item by item — and some make *fields* private individually even when the type is public, so making the type public is not enough.
+- **Names the moved code depended on.** Helpers, constants, and types it referenced must come along or be imported. Nothing checks this half in a dynamic language.
+- **Registration points.** Legacy systems wire things up in places a move does not touch: DI containers, route tables, plugin registries, serialization mappings, migration lists. Code that relocated cleanly can still be unreachable — or reachable under a name that no longer resolves — because a registry still points at the old location.
+
+**How you find out decides how you verify.** A compiler that refuses the build hands you the complete list for free: fix exactly what it names and nothing more. Where nothing checks — dynamic languages, reflection, string-keyed DI, runtime templates, config-driven wiring — the build and the unit tests can both pass while a moved function references a name that never arrived, or while a registry still points somewhere else. There, green is not evidence: exercise the moved code through a path that actually runs it, and grep the codebase (and the config) for the old module's name before calling the move done.
+
+**Grant the narrowest visibility that works.** Under a wall of privacy errors the reflex is to make everything public, which produces modules with no encapsulation — the boundary you were trying to repair, erased at the moment you drew it. Widen one item at a time; a caller reaching for a field is usually a caller that wants a method.
+
 **Discoveries go in the plan file, not the diff.** Bugs found: noted, not fixed. Better design spotted: plan file updated with a written reason, then continue. Silent divergence between plan and reality is how campaigns rot.
 
 ---
@@ -307,6 +319,10 @@ function generate_report(kind, data):
 | External system's types leak everywhere | `anti-corruption-layer` |
 | Duplicate variants behave differently | Choose canonical behavior deliberately, note in plan file, test it |
 | A move keeps breaking | Revert; find the hidden coupling; add a preparatory move |
+| Build fails on privacy/imports right after a move | Expected — fix exactly what the compiler names, one item at a time, before committing |
+| Tempted to make everything public to clear the errors | Widen one item at a time, or you erase the boundary you just drew |
+| Language has no compile-time check (dynamic, reflection, string-keyed DI) | Green isn't evidence — run the moved code through a real path, and grep config for the old location |
+| Moved code builds but is never reached | A registry still points at the old location: DI container, route table, plugin list, serialization map |
 | Found a bug mid-move | Note in plan file; fix in a separate change |
 | Team is actively developing in the same code | Smaller moves, merge often; never a long-lived restructure branch |
 | Change would alter a wire format, schema, or CLI output | Stop — that's a behavior change; keep the contract, or get explicit sign-off outside this campaign |

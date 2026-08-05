@@ -188,6 +188,18 @@ This order means every move lands on ground that has already stopped moving. Ext
 
 If step 3 or 4 fails and the cause isn't an obvious wiring slip, **revert and split the move into smaller moves.** A move that keeps failing is telling you a hidden coupling exists that Phase 1 missed — map it (usually shared state), add the preparatory move (`parameterize-globals`, `lift-shared-state`), and retry.
 
+### What breaks when code crosses a module boundary
+
+Extraction converts implicit same-file access into an explicit interface. Everything the moved code *offers* now needs a deliberate decision about who may touch it, and everything the moved code *used* must travel with it or be imported. Expect all three of these on almost every move:
+
+- **Visibility.** What was reachable because it shared a file is not reachable across the boundary. Languages that default to private make you say so item by item — and some make *fields* private individually even when the type itself is public, so "I made the struct public" does not mean callers can use it.
+- **Names the moved code depended on.** Helpers, constants, and types it referenced need to come along or be imported. This is the half that nothing checks in a dynamic language.
+- **The entry point.** While the original file is being carved up, the file holding `main` (or the framework's entry symbol) can briefly stop providing it. If that happens, the move was cut too coarse — take a smaller slice rather than patching around it.
+
+**How you find out decides how you verify.** A compiler that refuses the build hands you the complete list for free: fix exactly what it names and nothing more. Where nothing checks — dynamic languages, reflection, dependency injection by string name, templates resolved at runtime — the build *and* the unit tests can pass while a moved function references a name that never arrived. There, green is not evidence. Exercise the moved code through a path that actually runs it before you commit the move.
+
+**Grant the narrowest visibility that works.** Faced with a wall of privacy errors the reflex is to make everything public, which leaves you with a module that has no encapsulation — most of the value of the move, gone. Widen one item at a time. If a caller needs a field, ask whether it should be calling a method instead; the errors are a free design review of the interface you just created.
+
 **Discoveries during extraction** go in the plan file, not in the diff. Found a bug? Note it. See a better structure than the design? Update the design in the plan file — with a written reason — then continue. Silent divergence between plan and reality is how campaigns rot.
 
 ---
@@ -295,6 +307,7 @@ module storage: save_session(state) -> ...                          [green, comm
 **When:** closing out (Phase 5), when `main` still holds logic.
 **How:** `main` keeps exactly four jobs: read config/args, construct and wire modules, invoke the top-level operation, handle top-level errors. Everything else moves to the module that owns it.
 **Pitfall:** "setup helpers" parked next to main that are really business logic with a beard. If it makes a domain decision, it belongs in a domain module.
+**Also:** carving up the entry-point file can briefly delete the entry point itself — the build then reports no `main` rather than anything about what you moved. Treat that as the move being too coarse and take a smaller slice; don't chase the error.
 
 ### `split-config-from-logic`
 **When:** environment reads, flag parsing, and magic constants are scattered through the logic.
@@ -311,6 +324,10 @@ module storage: save_session(state) -> ...                          [green, comm
 | No tests and no easy way to add them | Golden-master at the entry points; smaller moves; never "skip the net" |
 | Tests already failing before you start | Record as baseline; add no new failures; don't fix during the campaign |
 | A move keeps breaking the build | Revert; find the hidden coupling; add a preparatory move (`parameterize-globals`, `lift-shared-state`) |
+| Build fails on privacy/imports right after a move | Expected — fix exactly what the compiler names, one item at a time, before committing |
+| Tempted to make everything public to clear the errors | Widen one item at a time; a caller reaching for a field usually wants a method |
+| Language has no compile-time check (dynamic, reflection, string-keyed DI) | Green isn't evidence — run the moved code through a real path before committing |
+| Build reports the entry point missing | The move was too coarse; revert and take a smaller slice |
 | Two regions share mutable state | `lift-shared-state` before separating them |
 | Extraction would touch 50 call sites at once | `introduce-facade` first, then move behind it |
 | Found a bug mid-extraction | Note in plan file; do not fix in this campaign |
