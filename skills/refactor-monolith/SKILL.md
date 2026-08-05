@@ -206,6 +206,15 @@ Two things make the trap easy to fall into. First, **never head-truncate compile
 
 **Grant the narrowest visibility that works.** Faced with a wall of privacy errors the reflex is to make everything public, which leaves you with a module that has no encapsulation — most of the value of the move, gone. Decide the narrowest workable visibility *per item* — that is a judgement about each name, not a reason to rebuild between fixes; make all those decisions, then apply them together. If a caller needs a field, ask whether it should be calling a method instead; the errors are a free design review of the interface you just created.
 
+### Moving a large block without retyping it
+
+A move is a *relocation*, and the worst way to relocate a few hundred lines is to type them out again. Retyping invites transcription typos that surface later as baffling exact-match failures, and a whole-file write larger than your output budget arrives truncated — or not at all. Both have burned real campaigns. Two rules keep big moves byte-faithful:
+
+- **Assemble the destination, don't dictate it.** Write only the new module's small parts by hand — header comment, imports — then bring the body across by copying the source file's *actual lines*: an editor's line-range copy, or a script that reads the file's lines, slices the range, and writes the result joined with the file's own line terminator. Check the terminator survived (count CR bytes before and after). Then make the wiring fixes — visibility, imports — as small exact-match edits.
+- **Delete by line range, not by reproduction.** Removing the moved block from the source by exact-matching hundreds of lines fails on the first invisible byte — a backslash, a tab, a trailing space. Confirm the range boundaries by reading them, splice the file without the range, and re-verify the terminator.
+
+Exact-match editors compare bytes. If a snippet is refused, do not re-guess escaping — that loop does not converge; re-read the exact lines and copy them verbatim from the tool output, or switch to the line-range approach. And after any splice, re-read the file before further exact-match edits: an editor that tracks staleness will rightly refuse to touch a file that changed underneath it.
+
 **Discoveries during extraction** go in the plan file, not in the diff. Found a bug? Note it. See a better structure than the design? Update the design in the plan file — with a written reason — then continue. Silent divergence between plan and reality is how campaigns rot.
 
 ---
@@ -333,6 +342,8 @@ module storage: save_session(state) -> ...                          [green, comm
 | Build fails on privacy/imports right after a move | Expected — read the whole list, fix all of it in one batched edit, rebuild once |
 | Tempted to truncate build output to keep it short | Never head-truncate errors; ask for a compact one-line-per-error format instead |
 | Tempted to make everything public to clear the errors | Choose narrowest-workable per item, then apply the decisions together |
+| An exact-match edit keeps being refused on a big block | Stop re-guessing invisible bytes; copy verbatim from tool output, or splice by line range keeping the file's own terminator |
+| Destination module is hundreds of lines | Assemble it: write the small header, relocate the body by line-range copy — never retype what you can move byte-for-byte |
 | Language has no compile-time check (dynamic, reflection, string-keyed DI) | Green isn't evidence — run the moved code through a real path before committing |
 | Build reports the entry point missing | The move was too coarse; revert and take a smaller slice |
 | Two regions share mutable state | `lift-shared-state` before separating them |
@@ -359,6 +370,7 @@ module storage: save_session(state) -> ...                          [green, comm
 | "I'll fix this little bug while I'm in here" | Now the diff changes behavior and structure at once, and the tests can't tell you which broke. Note it, move on. |
 | "I put the bug fix in its own clearly-labeled commit, so it's fine" | A labeled behavior change is still a behavior change inside a campaign that promised none. The label doesn't make it in scope — note it in the plan file; ship it as a separate change after. |
 | "Renaming things as I move them is basically free" | Renames double the diff and hide relocation errors inside it. Verbatim moves are auditable at a glance. |
+| "I'll just retype the block into the new file" | Hundreds of retyped lines mean transcription typos and truncated writes. Relocate the actual bytes by line range. |
 | "The plan file is overhead, I'll remember" | You are an agent; your context ends. The plan file is the campaign's memory across sessions and agents. |
 | "One shared `utils` module is convenient" | The junk drawer is how the last monolith started. Every function has a real home; find it. |
 | "It compiles, that's verification enough" | Compilers check types, not behavior. Run the tests, every move. |

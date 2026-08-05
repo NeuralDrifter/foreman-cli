@@ -191,6 +191,8 @@ Relocation converts implicit same-module access into an explicit interface. Ever
 
 **Grant the narrowest visibility that works.** Under a wall of privacy errors the reflex is to make everything public, which produces modules with no encapsulation — the boundary you were trying to repair, erased at the moment you drew it. Decide the narrowest workable visibility *per item* — a judgement about each name, not a reason to rebuild between fixes; make the decisions, then apply them together. A caller reaching for a field is usually a caller that wants a method.
 
+**Move large blocks by line range, not by retyping.** Retyping hundreds of lines invites transcription typos, and a whole-file write larger than your output budget arrives truncated. Write only the destination's small header by hand, then relocate the body by copying the source file's actual lines (editor line-range copy, or a script that slices the range and rejoins with the file's own line terminator — verify the terminator survived). Delete the source range the same way. If an exact-match edit is refused, don't re-guess invisible bytes — copy the snippet verbatim from tool output or switch to the line-range approach, and re-read the file after any splice before editing it again.
+
 **Discoveries go in the plan file, not the diff.** Bugs found: noted, not fixed. Better design spotted: plan file updated with a written reason, then continue. Silent divergence between plan and reality is how campaigns rot.
 
 ---
