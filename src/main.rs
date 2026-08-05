@@ -96,10 +96,15 @@ struct App {
     skill_rx: mpsc::UnboundedReceiver<Skill>,
     llm_action_tx: Option<mpsc::UnboundedSender<bool>>,
     active_skills: Vec<String>,
-    network_policy: NetworkPolicy,
+    shell_policy: ShellPolicy,
+    auto_approve_tools: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Which files have been read, and at what content — the basis of the
     /// read-before-write and staleness checks. Shared with the LLM task.
     file_tracker: std::sync::Arc<std::sync::Mutex<FileTracker>>,
+    
+    // Abort State
+    llm_task_handle: Option<tokio::task::JoinHandle<()>>,
+    last_escape_time: Option<std::time::Instant>,
 }
 
 // DeepSeek API Structs (OpenAI compatible)
@@ -288,467 +293,122 @@ fn sys_msg(text: String) -> ChatMessage {
 }
 
 // ---------------------------------------------------------------------------
-// Network policy for tool commands.
+// Shell policy.
 //
-// Deliberately worded throughout: these modes are a best-effort command filter,
-// NOT a sandbox. They stop an agent reaching the network by accident or misplaced
-// helpfulness. They do not make egress impossible, and nothing here may be
-// described to the model or the user as though they did — a false guarantee
-// invites putting real URLs, credentials, and data into commands on the belief
-// that nothing can leave, which is more dangerous than no guardrail at all.
-// Genuine enforcement means running the child process with networking disabled
-// at the OS level (container or WSL with no network). Until that exists, this is
-// a guardrail with known gaps, and it says so.
+// Two modes, and each name says exactly what it does:
 //
-// Design: NoNetwork is an ALLOWLIST — unrecognized commands are refused, so the
-// gaps fail closed. LanOnly refuses any network-capable command whose
-// destination cannot be shown to be loopback or RFC1918.
+//   Unrestricted — run_command is offered, and nothing filters what it runs.
+//   NoShell      — run_command is not offered at all.
+//
+// There is deliberately no middle mode. Fugue previously shipped "LAN-Only",
+// which parsed command strings and refused the ones that looked like they
+// reached a public host. It was removed because a string filter cannot see what
+// a command actually does: `python script.py` passes any such filter, and the
+// script it runs may do anything. Filtering command text is not a containment
+// boundary, and presenting it as one invites putting real URLs and real secrets
+// into commands on a guarantee that was never there.
+//
+// NoShell is a real boundary, but a narrow one — containment by absence of
+// mechanism. With no process-spawning tool offered, the tools that remain are
+// plain std::fs calls that open no socket. It stops the agent reaching the
+// network by stopping it from running anything at all. It does not make the
+// session airtight: the conversation still travels to the model provider, and
+// writes still change your files.
+//
+// Genuine sandboxing — child processes with networking disabled at the OS level
+// (WSL2 with no network, a container with --network none, a microVM) — is the
+// standard answer and is NOT implemented here. Until it is, Unrestricted means
+// unrestricted.
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum NetworkPolicy {
+enum ShellPolicy {
+    /// run_command is offered, and nothing filters what it runs.
     Unrestricted,
-    LanOnly,
-    NoNetwork,
+    /// No process-spawning tool is offered at all.
+    NoShell,
 }
 
-impl NetworkPolicy {
-    /// Status-bar text. Says "filtered", never "blocked" — see the note above.
+impl ShellPolicy {
+    /// Status-bar text. Describes the tool surface, which is all this controls.
     fn status_label(self) -> &'static str {
         match self {
-            NetworkPolicy::Unrestricted => "net: open",
-            NetworkPolicy::LanOnly => "net: lan-only (filtered)",
-            NetworkPolicy::NoNetwork => "net: offline (no shell)",
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            NetworkPolicy::Unrestricted => "Unrestricted",
-            NetworkPolicy::LanOnly => "LAN-Only",
-            NetworkPolicy::NoNetwork => "No-Network",
+            ShellPolicy::Unrestricted => "shell: on (unrestricted)",
+            ShellPolicy::NoShell => "shell: off",
         }
     }
 }
 
-/// Commands that cannot themselves open a network connection.
-const OFFLINE_OK: &[&str] = &[
-    "get-childitem", "gci", "ls", "dir", "get-content", "gc", "cat", "type",
-    "select-string", "sls", "findstr", "get-item", "gi", "test-path",
-    "get-location", "pwd", "set-location", "cd", "resolve-path", "split-path",
-    "join-path", "get-filehash", "tree", "more", "diff", "fc", "sort-object",
-    "sort", "select-object", "select", "where-object", "where", "foreach-object",
-    "measure-object", "measure", "group-object", "compare-object", "format-table",
-    "format-list", "out-string", "out-file", "write-output", "echo", "write-host",
-    "get-date", "get-help", "get-command", "get-member", "new-item", "set-content",
-    "add-content", "copy-item", "move-item", "rename-item", "remove-item",
-    "expand-archive", "compress-archive", "convertfrom-json", "convertto-json",
-    "get-process", "head", "tail", "wc", "grep", "awk", "sed",
-    // local-only formatters, linters, type checkers and test runners
-    "rustfmt", "black", "ruff", "isort", "mypy", "pyright", "tsc", "eslint",
-    "prettier", "pytest", "unittest", "jest", "vitest", "mocha", "phpunit", "rspec",
-];
-
-/// Commands whose purpose is to talk to the network, or that routinely do.
-const NETWORK_CAPABLE: &[&str] = &[
-    "curl", "wget", "iwr", "invoke-webrequest", "irm", "invoke-restmethod",
-    "start-bitstransfer", "bitsadmin", "certutil",
-    "ping", "test-connection", "test-netconnection", "tnc", "tracert", "pathping",
-    "nslookup", "resolve-dnsname", "dig", "host",
-    "ssh", "scp", "sftp", "ftp", "tftp", "telnet", "nc", "ncat", "netcat", "socat",
-    "rsync", "nmap", "masscan", "nikto", "sqlmap", "gobuster", "ffuf", "dirb",
-    "whatweb", "testssl", "sslscan", "hydra", "wpscan", "amass", "subfinder",
-    "git", "gh", "hub", "svn", "hg",
-    "npm", "npx", "pnpm", "yarn", "bun", "pip", "pip3", "poetry", "pipenv",
-    "conda", "uv", "cargo", "rustup", "dotnet", "nuget", "go", "mvn", "gradle",
-    "gradlew", "composer", "gem", "bundle", "sbt",
-    "docker", "podman", "kubectl", "helm", "terraform", "aws", "az", "gcloud",
-    "winget", "choco", "scoop", "apt", "apt-get", "yum", "dnf", "brew", "snap",
-    "start-process", "start", "explorer", "msedge", "chrome", "firefox",
-    "invoke-expression", "iex", "invoke-command", "enter-pssession", "new-object",
-];
-
-/// Build and package tools that stay offline only with an explicit flag.
-const OFFLINE_FLAG_REQUIRED: &[(&str, &str)] = &[
-    ("cargo", "--offline"),
-    ("npm", "--offline"),
-    ("pnpm", "--offline"),
-    ("yarn", "--offline"),
-    ("pip", "--no-index"),
-    ("pip3", "--no-index"),
-    ("dotnet", "--no-restore"),
-    ("bundle", "--local"),
-];
-
-/// Interpreters: safe to run a local script, unsafe with inline code.
-const INTERPRETERS: &[&str] = &[
-    "python", "python3", "py", "node", "deno", "ruby", "perl", "php",
-    "pwsh", "powershell", "bash", "sh", "zsh", "cmd",
-];
-
-const INLINE_EVAL_FLAGS: &[&str] = &[
-    "-c", "-e", "--eval", "-eval", "--command", "-command", "-ec",
-    "-encodedcommand", "--exec", "-exec", "/c", "/k",
-];
-
-/// Split a command line into statements, ignoring separators inside quotes.
-fn split_statements(cmd: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let chars: Vec<char> = cmd.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if c == '\'' && !in_double {
-            in_single = !in_single;
-            cur.push(c);
-        } else if c == '"' && !in_single {
-            in_double = !in_double;
-            cur.push(c);
-        } else if in_single || in_double {
-            cur.push(c);
-        } else if c == ';' || c == '\n' || c == '\r' || c == '|' {
-            out.push(std::mem::take(&mut cur));
-        } else if c == '&' {
-            if i + 1 < chars.len() && chars[i + 1] == '&' {
-                i += 1;
-            }
-            out.push(std::mem::take(&mut cur));
-        } else {
-            cur.push(c);
-        }
-        i += 1;
-    }
-    out.push(cur);
-    out.into_iter().filter(|s| !s.trim().is_empty()).collect()
+/// The policy a dispatched background agent runs under: always NoShell, whatever
+/// the session allows.
+///
+/// A dispatched agent approves its own tool calls — no human sees them before
+/// they run — so giving it a shell would let it execute commands the user was
+/// never asked about. That is privilege escalation through delegation: the child
+/// would hold authority the parent only held with a human standing behind it.
+/// A sub-agent must never exceed its parent, so the shell stops at the boundary.
+///
+/// This takes the session policy and ignores it on purpose: the signature says
+/// "whatever the session is, the answer is NoShell", and the test pins that for
+/// every variant. Agents keep the file tools, which spawn no process.
+fn dispatched_agent_policy(_session: ShellPolicy) -> ShellPolicy {
+    ShellPolicy::NoShell
 }
 
-/// The command a statement invokes, lowercased with any path and `.exe` stripped.
-fn leading_command(statement: &str) -> Option<String> {
-    for raw in statement.split_whitespace() {
-        let token = raw.trim_matches(|c| {
-            c == '(' || c == ')' || c == '"' || c == '\'' || c == '{' || c == '}'
-        });
-        if token.is_empty() || token.starts_with('$') {
-            continue;
-        }
-        let stem = token.rsplit(|c| c == '\\' || c == '/').next().unwrap_or(token);
-        let lower = stem.to_lowercase();
-        let lower = lower.strip_suffix(".exe").unwrap_or(&lower).to_string();
-        if lower.is_empty() {
-            continue;
-        }
-        return Some(lower);
-    }
-    None
+// ---------------------------------------------------------------------------
+// Runaway-cost limits.
+//
+// A dispatched agent is not one API call: it is a whole agentic session that
+// loops until the model stops asking for tools, and it may dispatch again. Cost
+// therefore scales as (fan-out ^ depth) x (turns per agent), and every one of
+// those three factors was unbounded. That is the "unbounded agent loop" shape of
+// Denial of Wallet, and it does not need an attacker — a model that decides to
+// recursively decompose a task does it by accident, on the user's key.
+//
+// Depth is the important one: it turns an exponential into a constant. It is
+// enforced by withholding the tool, the same absence-of-mechanism approach used
+// for the shell, so an agent at the limit cannot even attempt to dispatch.
+// ---------------------------------------------------------------------------
+
+/// How deep a dispatch chain may go. Depth 0 is the interactive session and a
+/// dispatched agent is depth 1, so at 1 only the session the user is talking to
+/// can dispatch, and agents can never spawn agents.
+const MAX_DISPATCH_DEPTH: u8 = 1;
+
+/// Most agents a single dispatch call may start. Extra tasks are refused and
+/// reported, never silently dropped.
+const MAX_AGENTS_PER_DISPATCH: usize = 8;
+
+/// Tool-call rounds one agentic session may take before it is cut off.
+///
+/// The interactive figure is a runaway brake, not a work budget: a human is
+/// watching it spend and can stop it. 100 was tried and proved far too low — a
+/// real refactoring campaign (survey, safety net, then extract-build-test-commit
+/// per module) spent 100 rounds getting a third of the way through its plan and
+/// was cut off mid-campaign. Agents keep a tight leash because nobody is
+/// watching them.
+const MAX_TURNS_INTERACTIVE: usize = 400;
+const MAX_TURNS_AGENT: usize = 25;
+
+/// Wall-clock ceiling on one dispatched agent, so an agent that never finishes
+/// cannot hang the session that is waiting on it.
+const AGENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Whether a session at this depth may dispatch further agents.
+fn can_dispatch(depth: u8) -> bool {
+    depth < MAX_DISPATCH_DEPTH
 }
 
-/// Hosts a statement references: URL authorities, bare IPv4 literals, `localhost`.
-/// Bare public hostnames are deliberately NOT inferred — that is why LanOnly
-/// refuses a network-capable command it cannot prove is local.
-fn extract_hosts(statement: &str) -> Vec<String> {
-    let mut hosts = Vec::new();
-    let lower = statement.to_lowercase();
-    let chars: Vec<char> = lower.chars().collect();
-
-    let mut search_from = 0;
-    while let Some(rel) = lower[search_from..].find("://") {
-        let start = search_from + rel + 3;
-        let mut end = start;
-        while end < chars.len() {
-            let c = chars[end];
-            if c == '/' || c == '?' || c == '#' || c == '"' || c == '\'' || c == ' '
-                || c == ')' || c == ',' || c == '\\' || c == ';'
-            {
-                break;
-            }
-            end += 1;
-        }
-        let mut authority: String = chars[start..end].iter().collect();
-        if let Some(at) = authority.rfind('@') {
-            authority = authority[at + 1..].to_string();
-        }
-        if !authority.starts_with('[') {
-            if let Some(colon) = authority.find(':') {
-                authority.truncate(colon);
-            }
-        }
-        if !authority.is_empty() {
-            hosts.push(authority);
-        }
-        search_from = end.max(search_from + rel + 3);
-    }
-
-    for raw in lower.split(|c: char| {
-        !(c.is_alphanumeric() || c == '.' || c == ':' || c == '-' || c == '_' || c == '[' || c == ']')
-    }) {
-        let token = raw.trim_matches('.');
-        if token.is_empty() {
-            continue;
-        }
-        if token == "localhost" {
-            hosts.push(token.to_string());
-            continue;
-        }
-        let bare = if token.starts_with('[') {
-            token.to_string()
-        } else {
-            token.split(':').next().unwrap_or(token).to_string()
-        };
-        if bare.parse::<std::net::Ipv4Addr>().is_ok() {
-            hosts.push(bare);
-        }
-    }
-
-    hosts.sort();
-    hosts.dedup();
-    hosts
-}
-
-/// Loopback and RFC1918 only. Link-local (169.254/16) is deliberately NOT local:
-/// it contains cloud instance-metadata addresses.
-fn is_local_host(host: &str) -> bool {
-    let h = host.trim().trim_matches(|c| c == '[' || c == ']').to_lowercase();
-    if h == "localhost" || h.ends_with(".localhost") || h == "0.0.0.0" {
-        return true;
-    }
-    if h.ends_with(".local") || h.ends_with(".localdomain") || h.ends_with(".test") {
-        return true;
-    }
-    if let Ok(ip) = h.parse::<std::net::Ipv4Addr>() {
-        let o = ip.octets();
-        return o[0] == 127
-            || o[0] == 10
-            || (o[0] == 172 && (16..=31).contains(&o[1]))
-            || (o[0] == 192 && o[1] == 168);
-    }
-    if let Ok(ip) = h.parse::<std::net::Ipv6Addr>() {
-        return ip.is_loopback();
-    }
-    false
-}
-
-fn statement_has_flag(statement: &str, flag: &str) -> bool {
-    statement
-        .to_lowercase()
-        .split_whitespace()
-        .any(|t| t.trim_matches(|c| c == '"' || c == '\'') == flag)
-}
-
-fn is_inline_eval(statement: &str) -> bool {
-    statement
-        .to_lowercase()
-        .split_whitespace()
-        .skip(1)
-        .any(|t| INLINE_EVAL_FLAGS.contains(&t.trim_matches(|c| c == '"' || c == '\'')))
-}
-
-fn block_msg(policy: NetworkPolicy, detail: &str, guidance: &str) -> String {
-    format!(
-        "BLOCKED by {} mode: {}. The command was NOT run. Do not retry it or reword it to get past \
-         the filter — the filter is incomplete, and keeping to policy is your responsibility rather \
-         than something it can guarantee. {}",
-        policy.name(),
-        detail,
-        guidance
-    )
-}
-
-/// Decide whether a shell command may run under the active policy.
-/// `Ok(())` means allowed; `Err(reason)` is shown to the model verbatim.
-fn check_command(policy: NetworkPolicy, cmd: &str) -> Result<(), String> {
-    if policy == NetworkPolicy::Unrestricted {
-        return Ok(());
-    }
-
-    for statement in split_statements(cmd) {
-        let Some(name) = leading_command(&statement) else {
-            continue;
-        };
-        let hosts = extract_hosts(&statement);
-        let is_net = NETWORK_CAPABLE.contains(&name.as_str());
-        let is_eval = INTERPRETERS.contains(&name.as_str()) && is_inline_eval(&statement);
-
-        match policy {
-            NetworkPolicy::Unrestricted => {}
-
-            NetworkPolicy::NoNetwork => {
-                if let Some(host) = hosts.first() {
-                    return Err(block_msg(
-                        policy,
-                        &format!("`{}` references the host `{}`", name, host),
-                        "Offline mode permits no connections at all, including loopback. Work from \
-                         local files, or ask the user to switch to LAN-Only mode if you need localhost.",
-                    ));
-                }
-                if let Some((_, flag)) = OFFLINE_FLAG_REQUIRED.iter().find(|(c, _)| *c == name) {
-                    if statement_has_flag(&statement, flag) {
-                        continue;
-                    }
-                    return Err(block_msg(
-                        policy,
-                        &format!("`{}` downloads dependencies unless run offline", name),
-                        &format!("Re-run it with `{}` if the work can be done from the local cache.", flag),
-                    ));
-                }
-                if is_net || is_eval {
-                    return Err(block_msg(
-                        policy,
-                        &format!("`{}` can reach the network", name),
-                        "Use local filesystem and offline operations only.",
-                    ));
-                }
-                if OFFLINE_OK.contains(&name.as_str()) || INTERPRETERS.contains(&name.as_str()) {
-                    continue;
-                }
-                return Err(block_msg(
-                    policy,
-                    &format!("`{}` is not on the offline allowlist", name),
-                    "Offline mode allows only commands known not to use the network, so anything \
-                     unrecognized is refused rather than assumed safe. Use a listed command, or ask \
-                     the user to add this one or change the mode.",
-                ));
-            }
-
-            NetworkPolicy::LanOnly => {
-                if let Some(public) = hosts.iter().find(|h| !is_local_host(h)) {
-                    return Err(block_msg(
-                        policy,
-                        &format!("`{}` targets `{}`, which is not a loopback or private address", name, public),
-                        "Permitted destinations are 127.0.0.0/8, localhost, 10.0.0.0/8, \
-                         172.16.0.0/12 and 192.168.0.0/16. Note that link-local addresses, including \
-                         instance-metadata endpoints, are not treated as local.",
-                    ));
-                }
-                if hosts.is_empty() && (is_net || is_eval) {
-                    return Err(block_msg(
-                        policy,
-                        &format!("`{}` can reach the network and no local destination is stated", name),
-                        "LAN-Only allows a network command only when its destination is visibly \
-                         loopback or private. Package installs, builds that fetch dependencies, and \
-                         git operations against remotes are outside the local network.",
-                    ));
-                }
-            }
-        }
-    }
-
-    Ok(())
-}
-
-#[cfg(test)]
-mod network_policy_tests {
-    use super::*;
-
-    fn blocked(policy: NetworkPolicy, cmd: &str) -> bool {
-        check_command(policy, cmd).is_err()
-    }
-
-    #[test]
-    fn unrestricted_allows_everything() {
-        assert!(!blocked(NetworkPolicy::Unrestricted, "curl https://example.com"));
-    }
-
-    #[test]
-    fn version_number_no_longer_reads_as_a_private_address() {
-        // Regression: a substring check for "10." let any URL containing it through.
-        assert!(blocked(NetworkPolicy::LanOnly, "curl https://tracker.example.com/v10.0/beacon"));
-        assert!(blocked(NetworkPolicy::LanOnly, "iwr https://x.example.org/10.zip"));
-    }
-
-    #[test]
-    fn local_filesystem_commands_are_not_mistaken_for_netcat() {
-        // Regression: a substring check for "nc " matched rsync, sync, async, *.enc.
-        assert!(!blocked(NetworkPolicy::NoNetwork, "Get-ChildItem .\\sync -Recurse"));
-        assert!(!blocked(NetworkPolicy::NoNetwork, "Get-Content data.enc | Select-String key"));
-    }
-
-    #[test]
-    fn cmdlet_aliases_are_recognized() {
-        for cmd in ["iwr https://x.com", "irm https://x.com", "Invoke-WebRequest https://x.com"] {
-            assert!(blocked(NetworkPolicy::NoNetwork, cmd), "{cmd} should be blocked");
-        }
-    }
-
-    #[test]
-    fn implicit_fetches_are_recognized() {
-        for cmd in ["git pull", "npm install", "pip install requests", "cargo build", "dotnet restore"] {
-            assert!(blocked(NetworkPolicy::NoNetwork, cmd), "{cmd} should be blocked offline");
-            assert!(blocked(NetworkPolicy::LanOnly, cmd), "{cmd} should be blocked on lan-only");
-        }
-    }
-
-    #[test]
-    fn offline_flags_permit_cached_builds() {
-        assert!(!blocked(NetworkPolicy::NoNetwork, "cargo test --offline"));
-        assert!(!blocked(NetworkPolicy::NoNetwork, "pip install --no-index -e ."));
-        assert!(blocked(NetworkPolicy::NoNetwork, "cargo test"));
-    }
-
-    #[test]
-    fn loopback_is_lan_only_but_not_offline() {
-        let cmd = "curl http://localhost:5000/health";
-        assert!(!blocked(NetworkPolicy::LanOnly, cmd));
-        assert!(blocked(NetworkPolicy::NoNetwork, cmd));
-    }
-
-    #[test]
-    fn private_ranges_allowed_on_lan_only() {
-        for cmd in [
-            "Test-NetConnection 192.168.1.10 -Port 22",
-            "curl http://10.0.0.5:8080/api",
-            "curl http://172.16.4.9/status",
-        ] {
-            assert!(!blocked(NetworkPolicy::LanOnly, cmd), "{cmd} should be allowed");
-        }
-        assert!(blocked(NetworkPolicy::LanOnly, "curl http://172.32.0.1/"));
-    }
-
-    #[test]
-    fn instance_metadata_is_not_treated_as_local() {
-        assert!(blocked(NetworkPolicy::LanOnly, "curl http://169.254.169.254/latest/meta-data/"));
-    }
-
-    #[test]
-    fn later_statements_are_checked_too() {
-        assert!(blocked(NetworkPolicy::NoNetwork, "Get-ChildItem; curl https://example.com"));
-        assert!(blocked(NetworkPolicy::NoNetwork, "ls && wget https://example.com/x"));
-        assert!(blocked(NetworkPolicy::LanOnly, "cd C:\\app; git push origin main"));
-    }
-
-    #[test]
-    fn interpreters_allowed_for_scripts_refused_for_inline_code() {
-        assert!(!blocked(NetworkPolicy::NoNetwork, "python run_tests.py"));
-        assert!(blocked(NetworkPolicy::NoNetwork, "python -c \"import urllib.request\""));
-        assert!(blocked(NetworkPolicy::NoNetwork, "powershell -Command \"(New-Object Net.WebClient)\""));
-    }
-
-    #[test]
-    fn offline_mode_refuses_unknown_commands() {
-        assert!(blocked(NetworkPolicy::NoNetwork, "mystery-tool --do-thing"));
-        assert!(!blocked(NetworkPolicy::LanOnly, "mystery-tool --do-thing"));
-    }
-
-    #[test]
-    fn quoted_separators_do_not_split_statements() {
-        assert!(!blocked(NetworkPolicy::NoNetwork, "Select-String -Pattern 'a;b|c' -Path notes.txt"));
-    }
-
-    #[test]
-    fn test_runners_work_offline() {
-        for cmd in ["pytest -q", "Get-Content Cargo.toml", "rustfmt --check src/main.rs"] {
-            assert!(!blocked(NetworkPolicy::NoNetwork, cmd), "{cmd} should be allowed");
-        }
-    }
+/// Tool-call rounds allowed at this depth.
+fn max_turns(depth: u8) -> usize {
+    if depth == 0 { MAX_TURNS_INTERACTIVE } else { MAX_TURNS_AGENT }
 }
 
 // ---------------------------------------------------------------------------
 // In-process file tools.
 //
 // These are implemented entirely in Rust with std::fs — they spawn no process and
-// open no socket. That is the point: in offline mode `run_command` is withdrawn
+// open no socket. That is the point: in No-Shell mode `run_command` is withdrawn
 // from the tool list altogether, so the agent has no mechanism to reach the
 // network rather than a filter standing between it and one. A guarantee by
 // absence of mechanism is checkable by reading this code.
@@ -1219,24 +879,17 @@ fn tool_mutates_filesystem(name: &str) -> bool {
     matches!(name, "write_file" | "edit_file" | "move_path" | "create_directory")
 }
 
-fn get_tools(policy: NetworkPolicy) -> Vec<Tool> {
-    let mut run_command_desc = "Run a shell command via PowerShell".to_string();
-    // This note describes a POLICY the model must follow, never a capability it lacks.
-    // Claiming egress is impossible would invite careless use of real URLs and real
-    // data on the assumption nothing can leave — so state the rule, and state plainly
-    // that enforcement is a best-effort filter rather than a sandbox.
-    // (NoNetwork does not need a note here: the tool is not offered at all.)
-    if policy == NetworkPolicy::LanOnly {
-        run_command_desc.push_str(
-            ". NOTE: LAN-ONLY MODE IS ACTIVE. You must not reach hosts outside the local network. \
-             Permitted destinations are loopback and private ranges only: 127.0.0.0/8, localhost, 10.0.0.0/8, \
-             172.16.0.0/12, 192.168.0.0/16. Public hostnames and public IP addresses are out of bounds, as are \
-             package installs, builds, and git operations that fetch from public registries or remotes. \
-             IMPORTANT: this is enforced by a best-effort command filter, NOT by network-level blocking. Egress is \
-             still physically possible. Do not treat a command as safe because you expect it to be blocked, and never \
-             put a real external URL, credential, or sensitive value into a command on that assumption. \
-             This mode narrows scope for local development and testing; it does not authorize scanning or probing any host.");
-    }
+fn get_tools(policy: ShellPolicy, depth: u8) -> Vec<Tool> {
+    // Nothing filters this command, and the description says so. Claiming a
+    // restriction that isn't enforced would invite careless use of real URLs and
+    // real data on the assumption something would catch it.
+    // (NoShell needs no note here: the tool is not offered at all.)
+    let run_command_desc =
+        "Run a shell command via PowerShell. NOTE: commands are not filtered or sandboxed — \
+         whatever you run has the same access to the filesystem and the network as the user does. \
+         Treat network access, package installs and remote git operations as ordinary actions the \
+         user is trusting you with, not as things something else will stop."
+            .to_string();
 
     let func = |name: &str, description: String, parameters: serde_json::Value| Tool {
         tool_type: "function".to_string(),
@@ -1343,10 +996,10 @@ fn get_tools(policy: NetworkPolicy) -> Vec<Tool> {
         ),
     ];
 
-    // Offline mode withdraws shell access entirely. This is the enforcement: with no
+    // No-Shell withdraws shell access entirely. This is the enforcement: with no
     // process-spawning tool offered, the remaining tools are pure std::fs calls that
     // cannot open a socket, so there is no mechanism to filter and none to bypass.
-    if policy != NetworkPolicy::NoNetwork {
+    if policy != ShellPolicy::NoShell {
         tools.push(func(
             "run_command",
             run_command_desc,
@@ -1356,6 +1009,42 @@ fn get_tools(policy: NetworkPolicy) -> Vec<Tool> {
                 "required": ["command"]
             }),
         ));
+    }
+
+    // Withheld once the dispatch chain is at its limit, so an agent at max depth
+    // has no mechanism to spawn another rather than a rule asking it not to.
+    if can_dispatch(depth) {
+        tools.push(Tool {
+            tool_type: "function".to_string(),
+            function: FunctionConfig {
+                name: "dispatch_agents".to_string(),
+                description: format!(
+                    "Dispatch background agents to solve independent problems concurrently. Pass an array of clear \
+                     task instructions. Each agent is fully autonomous but runs silently; they cannot ask the user \
+                     questions. They return their final results to you when finished. IMPORTANT LIMITS: dispatched \
+                     agents have NO shell — run_command is never offered to them, whatever this session allows — so \
+                     they cannot run builds, tests, linters, git, or any other command. They cannot dispatch agents \
+                     of their own. At most {} run per call and each is cut off after {} tool-call rounds or {} \
+                     seconds. They can read, search and write files, and they approve their own file writes with no \
+                     human review. Dispatch them for reading, searching, analysis and drafting; do the work that \
+                     needs a command yourself.",
+                    MAX_AGENTS_PER_DISPATCH,
+                    MAX_TURNS_AGENT,
+                    AGENT_TIMEOUT.as_secs(),
+                ),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "tasks": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Array of specific task prompts"
+                        }
+                    },
+                    "required": ["tasks"]
+                }),
+            }
+        });
     }
 
     tools.extend(vec![
@@ -1396,27 +1085,37 @@ fn get_tools(policy: NetworkPolicy) -> Vec<Tool> {
 mod tool_surface_tests {
     use super::*;
 
-    fn tool_names(policy: NetworkPolicy) -> Vec<String> {
-        get_tools(policy).into_iter().map(|t| t.function.name).collect()
+    fn tool_names(policy: ShellPolicy) -> Vec<String> {
+        get_tools(policy, 0).into_iter().map(|t| t.function.name).collect()
     }
 
     #[test]
-    fn offline_mode_offers_no_shell() {
-        let names = tool_names(NetworkPolicy::NoNetwork);
+    fn no_shell_mode_offers_no_shell() {
+        let names = tool_names(ShellPolicy::NoShell);
         assert!(!names.contains(&"run_command".to_string()),
-            "offline mode must not expose a process-spawning tool");
+            "No-Shell must not expose a process-spawning tool");
     }
 
     #[test]
-    fn other_modes_keep_the_shell() {
-        for policy in [NetworkPolicy::Unrestricted, NetworkPolicy::LanOnly] {
-            assert!(tool_names(policy).contains(&"run_command".to_string()));
-        }
+    fn unrestricted_keeps_the_shell() {
+        assert!(tool_names(ShellPolicy::Unrestricted).contains(&"run_command".to_string()));
+    }
+
+    /// The shell description must not imply a restriction nothing enforces.
+    #[test]
+    fn shell_description_does_not_promise_filtering() {
+        let desc = get_tools(ShellPolicy::Unrestricted, 0)
+            .into_iter()
+            .find(|t| t.function.name == "run_command")
+            .expect("run_command offered when unrestricted")
+            .function
+            .description;
+        assert!(desc.contains("not filtered"), "must state commands are unfiltered: {desc}");
     }
 
     #[test]
     fn file_tools_available_in_every_mode() {
-        for policy in [NetworkPolicy::Unrestricted, NetworkPolicy::LanOnly, NetworkPolicy::NoNetwork] {
+        for policy in [ShellPolicy::Unrestricted, ShellPolicy::NoShell] {
             let names = tool_names(policy);
             for expected in ["read_file", "list_files", "search_files", "write_file", "move_path", "create_directory"] {
                 assert!(names.contains(&expected.to_string()), "{expected} missing for {policy:?}");
@@ -1436,9 +1135,177 @@ mod tool_surface_tests {
 
     #[test]
     fn edit_file_is_offered_everywhere() {
-        for policy in [NetworkPolicy::Unrestricted, NetworkPolicy::LanOnly, NetworkPolicy::NoNetwork] {
+        for policy in [ShellPolicy::Unrestricted, ShellPolicy::NoShell] {
             assert!(tool_names(policy).contains(&"edit_file".to_string()));
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dispatched-agent containment.
+//
+// A dispatched agent runs with auto_approve_tools = true: no human sees its tool
+// calls before they execute. Containment therefore cannot rest on approval, and
+// with the command filter gone it cannot rest on inspection either. It rests on
+// one thing: a dispatched agent is never offered a shell. These tests pin that.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod agent_containment_tests {
+    use super::*;
+
+    /// Tools a dispatched agent is offered: always NoShell, always depth >= 1.
+    fn agent_tools(session: ShellPolicy) -> Vec<String> {
+        get_tools(dispatched_agent_policy(session), 1)
+            .into_iter()
+            .map(|t| t.function.name)
+            .collect()
+    }
+
+    fn tool_names_for(policy: ShellPolicy, depth: u8) -> Vec<String> {
+        get_tools(policy, depth).into_iter().map(|t| t.function.name).collect()
+    }
+
+    /// The core invariant: whatever the session allows, a dispatched agent gets
+    /// NoShell. A sub-agent must never hold authority its parent only held with
+    /// a human standing behind it.
+    #[test]
+    fn dispatched_agents_never_inherit_a_shell() {
+        for session in [ShellPolicy::Unrestricted, ShellPolicy::NoShell] {
+            let agent = dispatched_agent_policy(session);
+            assert_eq!(
+                agent,
+                ShellPolicy::NoShell,
+                "session {session:?} must still yield a shell-less agent",
+            );
+            assert!(
+                !agent_tools(session).contains(&"run_command".to_string()),
+                "dispatched agent must not be offered a shell (session {session:?})",
+            );
+        }
+    }
+
+    /// Agents keep the tools that spawn no process, so they stay useful for
+    /// reading, searching and drafting.
+    #[test]
+    fn dispatched_agents_keep_the_file_tools() {
+        let names = agent_tools(ShellPolicy::Unrestricted);
+        for expected in ["read_file", "list_files", "search_files", "write_file", "edit_file"] {
+            assert!(names.contains(&expected.to_string()), "{expected} missing for agents");
+        }
+    }
+
+    /// The description must warn the model what agents cannot do, so it does not
+    /// dispatch work that silently cannot be done.
+    #[test]
+    fn dispatch_description_states_its_limits() {
+        let desc = get_tools(ShellPolicy::Unrestricted, 0)
+            .into_iter()
+            .find(|t| t.function.name == "dispatch_agents")
+            .expect("dispatch_agents offered at depth 0")
+            .function
+            .description;
+        assert!(desc.contains("NO shell"), "must state agents have no shell: {desc}");
+        assert!(desc.contains("cannot dispatch agents"), "must state agents cannot recurse: {desc}");
+        assert!(
+            desc.contains(&MAX_AGENTS_PER_DISPATCH.to_string()),
+            "must state the fan-out limit: {desc}",
+        );
+    }
+
+    /// No-Shell holds by absence of mechanism, which auto-approval cannot undo.
+    #[test]
+    fn no_shell_agents_have_nothing_to_auto_approve() {
+        assert!(!tool_names_for(ShellPolicy::NoShell, 0).contains(&"run_command".to_string()));
+    }
+
+    // --- Runaway-cost limits (Denial of Wallet) -----------------------------
+
+    /// Depth is what turns the cost from exponential into constant: the session
+    /// may dispatch, and nothing it dispatches may dispatch again.
+    #[test]
+    fn dispatch_stops_at_the_depth_limit() {
+        assert!(can_dispatch(0), "the interactive session may dispatch");
+        assert!(!can_dispatch(MAX_DISPATCH_DEPTH), "agents at the limit may not");
+
+        for policy in [ShellPolicy::Unrestricted, ShellPolicy::NoShell] {
+            assert!(
+                tool_names_for(policy, 0).contains(&"dispatch_agents".to_string()),
+                "depth 0 keeps the tool",
+            );
+            for depth in [MAX_DISPATCH_DEPTH, MAX_DISPATCH_DEPTH + 1, 200] {
+                assert!(
+                    !tool_names_for(policy, depth).contains(&"dispatch_agents".to_string()),
+                    "depth {depth} must not be offered dispatch_agents",
+                );
+            }
+        }
+    }
+
+    /// A dispatched agent gets no dispatch tool, so recursion cannot start —
+    /// the same absence-of-mechanism guarantee used for the shell.
+    #[test]
+    fn agents_cannot_spawn_further_agents() {
+        for session in [ShellPolicy::Unrestricted, ShellPolicy::NoShell] {
+            assert!(
+                !agent_tools(session).contains(&"dispatch_agents".to_string()),
+                "sub-agents must not be able to dispatch (session {session:?})",
+            );
+        }
+    }
+
+    /// Every cost factor has a ceiling, and agents are capped tighter than the
+    /// session a human is watching.
+    #[test]
+    fn every_cost_factor_is_bounded() {
+        assert!(MAX_DISPATCH_DEPTH >= 1, "the session must be able to dispatch at all");
+        assert!(MAX_AGENTS_PER_DISPATCH > 0, "fan-out must be bounded above zero");
+        assert!(max_turns(0) > 0 && max_turns(1) > 0, "both turn limits are real");
+        assert!(
+            max_turns(1) < max_turns(0),
+            "an unattended agent gets less rope than the watched session",
+        );
+        assert!(AGENT_TIMEOUT.as_secs() > 0, "agents must have a wall-clock ceiling");
+    }
+
+    /// The chain that used to reach the network: an agent writes a script, then
+    /// runs it. Writing still works (writing is inert). Executing is what mattered,
+    /// and that step no longer exists for a dispatched agent in any session.
+    ///
+    /// Proves the surviving half really is inert: the script is written to disk
+    /// with content that would open a socket, and no agent tool can start it.
+    #[test]
+    fn agent_can_still_write_a_script_but_never_run_one() {
+        let dir = std::env::temp_dir().join("fugue_agent_chain_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let script = dir.join("written_by_agent.py");
+
+        // Step 1 still succeeds: no extension filter, no content inspection, and
+        // a dispatched agent approves this write itself.
+        let tracker = std::sync::Arc::new(std::sync::Mutex::new(FileTracker::default()));
+        let args = serde_json::json!({
+            "path": script.to_string_lossy(),
+            "content": "import socket\n\
+                        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n\
+                        print('EXECUTED, socket usable:', s.fileno() != -1)\n\
+                        s.close()\n",
+        });
+        let write_result = tool_write_file(&args, &tracker);
+        assert!(
+            !write_result.starts_with("Error") && !write_result.starts_with("REFUSED"),
+            "write should still succeed: {write_result}",
+        );
+        assert!(script.exists(), "the script really is on disk");
+
+        // Step 2 is gone. Whatever the session policy, the agent's tool surface
+        // contains nothing that can start a process, so those bytes stay inert.
+        for session in [ShellPolicy::Unrestricted, ShellPolicy::NoShell] {
+            assert!(
+                !agent_tools(session).contains(&"run_command".to_string()),
+                "no execution path for a dispatched agent (session {session:?})",
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -1610,8 +1477,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         skill_rx,
         llm_action_tx: None,
         active_skills: Vec::new(),
-        network_policy: NetworkPolicy::Unrestricted,
+        shell_policy: ShellPolicy::Unrestricted,
+        auto_approve_tools: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         file_tracker: std::sync::Arc::new(std::sync::Mutex::new(FileTracker::default())),
+        llm_task_handle: None,
+        last_escape_time: None,
     };
 
     let res = run_app(&mut terminal, &mut app).await;
@@ -1645,10 +1515,47 @@ fn fetch_deepseek_key() -> io::Result<String> {
     Ok(key)
 }
 
+/// Sends the UI's `DONE` sentinel when dropped — that is, however the agent
+/// turn ends: normal finish, early return, error path, or a new `break` someone
+/// adds later.
+///
+/// The TUI clears `is_waiting_for_llm` only on `DONE`. A path that exits without
+/// one leaves the input box locked while the title still reads "Thinking...",
+/// so the app looks alive and busy while nothing is running and the user cannot
+/// type. That is exactly what the turn-limit `break` did when it was first
+/// added: it exited above both `DONE` sends and locked the session out.
+///
+/// Making it a drop guard means the sentinel is tied to the function returning
+/// rather than to each author remembering, so the bug cannot come back.
+struct DoneOnDrop(mpsc::UnboundedSender<ChatMessage>);
+
+impl Drop for DoneOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.send(sys_msg("DONE".to_string()));
+    }
+}
+
 // Background task to talk to DeepSeek
-async fn fetch_llm_response(history: Vec<ChatMessage>, api_key: String, tx: mpsc::UnboundedSender<ChatMessage>, skills: Vec<Skill>, mut action_rx: mpsc::UnboundedReceiver<bool>, mut active_skills: Vec<String>, network_policy: NetworkPolicy, file_tracker: std::sync::Arc<std::sync::Mutex<FileTracker>>) {
+fn fetch_llm_response(
+    history: Vec<ChatMessage>, 
+    api_key: String, 
+    tx: mpsc::UnboundedSender<ChatMessage>, 
+    skills: Vec<Skill>, 
+    mut action_rx: mpsc::UnboundedReceiver<bool>, 
+    mut active_skills: Vec<String>, 
+    shell_policy: ShellPolicy,
+    file_tracker: std::sync::Arc<std::sync::Mutex<FileTracker>>,
+    auto_approve_tools: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    // 0 for the interactive session, +1 for each dispatch hop.
+    depth: u8
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    Box::pin(async move {
+    // Named binding, not `let _ =`: this must live until the turn ends, because
+    // dropping it is what unlocks the UI. See DoneOnDrop.
+    let _done_guard = DoneOnDrop(tx.clone());
+
     let _ = tx.send(sys_msg("Sending request to DeepSeek...".to_string()));
-    
+
     let client = reqwest::Client::new();
     
     let mut llm_history: Vec<ChatMessage> = history.into_iter().filter(|m| m.role != "system").collect();
@@ -1656,17 +1563,35 @@ async fn fetch_llm_response(history: Vec<ChatMessage>, api_key: String, tx: mpsc
     
     let mut current_history = llm_history;
 
+    // Tool-call rounds taken so far. Without a ceiling a model that keeps asking
+    // for tools bills forever; see the runaway-cost limits above.
+    let mut turns_taken = 0usize;
+    let turn_limit = max_turns(depth);
+
     loop {
+        if turns_taken >= turn_limit {
+            let _ = tx.send(sys_msg(format!(
+                "STOPPED: reached the limit of {} tool-call rounds for this request. \
+                 Nothing is running now and the input box is unlocked. Everything already \
+                 written to disk or committed is kept — this stopped between rounds, not \
+                 mid-write. To continue, just say so; if this was a planned campaign, its \
+                 plan file records what is done and what is next.",
+                turn_limit
+            )));
+            break;
+        }
+        turns_taken += 1;
+
         if let Some(sys) = current_history.first_mut() {
             if sys.role == "system" {
                 *sys = sys_msg(get_skills_system_prompt(&skills, &active_skills));
             }
         }
-        
+
         let req_body = ChatRequest {
             model: "deepseek-chat".to_string(),
             messages: current_history.clone(),
-            tools: Some(get_tools(network_policy)),
+            tools: Some(get_tools(shell_policy, depth)),
         };
 
         let res = client
@@ -1756,21 +1681,49 @@ async fn fetch_llm_response(history: Vec<ChatMessage>, api_key: String, tx: mpsc
                                                     args.get("path").and_then(|v| v.as_str()).unwrap_or("?")
                                                 ),
                                             };
-                                            let _ = tx.send(sys_msg(format!("PERMISSION_REQUEST: {}", summary)));
-
-                                            if let Some(approved) = action_rx.recv().await {
-                                                if approved {
-                                                    tool_output = match call.function.name.as_str() {
-                                                        "write_file" => tool_write_file(&args, &file_tracker),
-                                                        "edit_file" => tool_edit_file(&args, &file_tracker),
-                                                        "move_path" => tool_move_path(&args),
-                                                        _ => tool_create_directory(&args),
-                                                    };
-                                                } else {
-                                                    tool_output = "Denied by user.".to_string();
-                                                }
+                                            // ACCEPTED RISK, deliberate — do not "fix" without asking.
+                                            // A dispatched agent (auto_approve_tools = true) approves its
+                                            // own writes, so it can change the working tree with no human
+                                            // review. That is real, and it is the one escalation left after
+                                            // the shell was withdrawn.
+                                            //
+                                            // It stands because the alternative does not work: dispatched
+                                            // agents are handed a throwaway approval channel whose sender is
+                                            // never used, so setting this false would make them await a
+                                            // prompt that can never arrive and hang the session. Making it
+                                            // work means routing approval requests from background agents to
+                                            // the UI and back, and deciding what the UX is when several
+                                            // agents block at once — a feature, not a flag flip.
+                                            //
+                                            // Mitigations already in place: the file tracker's read-before-
+                                            // write and truncation guards still apply to agents, writes are
+                                            // backed up, and git is the backstop. Prefer dispatching agents
+                                            // for read-and-report work.
+                                            if auto_approve_tools.load(std::sync::atomic::Ordering::SeqCst) {
+                                                let _ = tx.send(sys_msg(format!("AUTO_APPROVED: {}", summary)));
+                                                tool_output = match call.function.name.as_str() {
+                                                    "write_file" => tool_write_file(&args, &file_tracker),
+                                                    "edit_file" => tool_edit_file(&args, &file_tracker),
+                                                    "move_path" => tool_move_path(&args),
+                                                    _ => tool_create_directory(&args),
+                                                };
                                             } else {
-                                                tool_output = "Aborted.".to_string();
+                                                let _ = tx.send(sys_msg(format!("PERMISSION_REQUEST: {}", summary)));
+
+                                                if let Some(approved) = action_rx.recv().await {
+                                                    if approved {
+                                                        tool_output = match call.function.name.as_str() {
+                                                            "write_file" => tool_write_file(&args, &file_tracker),
+                                                            "edit_file" => tool_edit_file(&args, &file_tracker),
+                                                            "move_path" => tool_move_path(&args),
+                                                            _ => tool_create_directory(&args),
+                                                        };
+                                                    } else {
+                                                        tool_output = "Denied by user.".to_string();
+                                                    }
+                                                } else {
+                                                    tool_output = "Aborted.".to_string();
+                                                }
                                             }
                                         }
                                     } else if call.function.name == "list_files" {
@@ -1784,41 +1737,51 @@ async fn fetch_llm_response(history: Vec<ChatMessage>, api_key: String, tx: mpsc
                                     } else if call.function.name == "run_command" {
                                         if let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.function.arguments) {
                                             if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
-                                                // Offline mode does not offer this tool, but a model working
+                                                // No-Shell does not offer this tool, but a model working
                                                 // from history recorded before the switch may still call it.
                                                 // Refuse here as well so the guarantee does not depend on the
                                                 // model having noticed the tool list changed.
-                                                let blocked_reason = if network_policy == NetworkPolicy::NoNetwork {
+                                                let blocked_reason = if shell_policy == ShellPolicy::NoShell {
                                                     Some(
-                                                        "BLOCKED: shell access is not available in Offline mode. \
-                                                         The run_command tool has been withdrawn, so no command can be run at all. \
+                                                        "BLOCKED: No-Shell mode is active. The run_command tool has been \
+                                                         withdrawn, so no command can be run at all. \
                                                          Use read_file, list_files, search_files, write_file, move_path and create_directory, \
-                                                         or ask the user to switch network policy if you genuinely need a shell."
+                                                         or ask the user to turn the shell back on if you genuinely need one."
                                                             .to_string(),
                                                     )
                                                 } else {
-                                                    check_command(network_policy, cmd).err()
+                                                    None
                                                 };
 
                                                 if let Some(reason) = blocked_reason {
-                                                    let _ = tx.send(sys_msg(format!("PERMISSION_REQUEST: [BLOCKED] {}", cmd)));
+                                                    let _ = tx.send(sys_msg(format!("BLOCKED: {}", cmd)));
                                                     tool_output = reason;
                                                 } else {
-                                                    let _ = tx.send(sys_msg(format!("PERMISSION_REQUEST: {}", cmd)));
-                                                    
-                                                    if let Some(approved) = action_rx.recv().await {
-                                                        if approved {
-                                                            if let Ok(output) = Command::new("powershell").arg("-Command").arg(cmd).output() {
-                                                                tool_output = String::from_utf8_lossy(&output.stdout).to_string();
-                                                                tool_output.push_str(&String::from_utf8_lossy(&output.stderr));
-                                                            } else {
-                                                                tool_output = "Failed to run command".to_string();
-                                                            }
+                                                    if auto_approve_tools.load(std::sync::atomic::Ordering::SeqCst) {
+                                                        let _ = tx.send(sys_msg(format!("AUTO_APPROVED: {}", cmd)));
+                                                        if let Ok(output) = Command::new("powershell").arg("-Command").arg(cmd).output() {
+                                                            tool_output = String::from_utf8_lossy(&output.stdout).to_string();
+                                                            tool_output.push_str(&String::from_utf8_lossy(&output.stderr));
                                                         } else {
-                                                            tool_output = "Command execution denied by user.".to_string();
+                                                            tool_output = "Failed to run command".to_string();
                                                         }
                                                     } else {
-                                                        tool_output = "Command execution aborted.".to_string();
+                                                        let _ = tx.send(sys_msg(format!("PERMISSION_REQUEST: {}", cmd)));
+                                                        
+                                                        if let Some(approved) = action_rx.recv().await {
+                                                            if approved {
+                                                                if let Ok(output) = Command::new("powershell").arg("-Command").arg(cmd).output() {
+                                                                    tool_output = String::from_utf8_lossy(&output.stdout).to_string();
+                                                                    tool_output.push_str(&String::from_utf8_lossy(&output.stderr));
+                                                                } else {
+                                                                    tool_output = "Failed to run command".to_string();
+                                                                }
+                                                            } else {
+                                                                tool_output = "Command execution denied by user.".to_string();
+                                                            }
+                                                        } else {
+                                                            tool_output = "Command execution aborted.".to_string();
+                                                        }
                                                     }
                                                 }
                                             }
@@ -1854,6 +1817,101 @@ async fn fetch_llm_response(history: Vec<ChatMessage>, api_key: String, tx: mpsc
                                                 tool_output = format!("Skill '{}' is now DEACTIVATED and removed from context.", resolved);
                                             }
                                         }
+                                    } else if call.function.name == "dispatch_agents" {
+                                        if let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.function.arguments) {
+                                            if let Some(tasks) = args.get("tasks").and_then(|v| v.as_array()) {
+                                                let mut futures = Vec::new();
+
+                                                // Fan-out ceiling. Extra tasks are refused and reported
+                                                // rather than queued, so the model can re-dispatch them
+                                                // deliberately instead of the cost arriving silently.
+                                                let requested = tasks.len();
+                                                let accepted = requested.min(MAX_AGENTS_PER_DISPATCH);
+                                                let refused_note = if requested > accepted {
+                                                    format!(
+                                                        "\nNOTE: {} tasks were requested but only the first {} were run \
+                                                         ({} is the per-call limit). The remaining {} were NOT started — \
+                                                         dispatch them in another call if they are still needed.\n\n",
+                                                        requested, accepted, MAX_AGENTS_PER_DISPATCH, requested - accepted
+                                                    )
+                                                } else {
+                                                    String::new()
+                                                };
+                                                let _ = tx.send(sys_msg(format!("Spawning {} background agents...", accepted)));
+
+                                                for task in tasks.iter().take(accepted) {
+                                                    if let Some(task_str) = task.as_str() {
+                                                        let prompt = task_str.to_string();
+                                                        let key = api_key.clone();
+                                                        let skills_clone = skills.clone();
+                                                        let active_skills_clone = active_skills.clone();
+                                                        let shell = dispatched_agent_policy(shell_policy);
+                                                        let ft = file_tracker.clone();
+                                                        let child_depth = depth.saturating_add(1);
+
+                                                        futures.push(tokio::spawn(async move {
+                                                            let (dummy_tx, mut dummy_rx) = mpsc::unbounded_channel();
+                                                            let (_dummy_action_tx, dummy_action_rx) = mpsc::unbounded_channel();
+                                                            
+                                                            let history = vec![ChatMessage {
+                                                                role: "user".to_string(),
+                                                                content: Some(prompt.clone()),
+                                                                tool_calls: None,
+                                                                tool_call_id: None,
+                                                                name: None,
+                                                            }];
+                                                            
+                                                            // auto_approve_tools = true: nothing here can
+                                                            // prompt a human. That is exactly why `shell`
+                                                            // above is NoShell — see dispatched_agent_policy.
+                                                            let agent = tokio::spawn(async move {
+                                                                fetch_llm_response(history, key, dummy_tx, skills_clone, dummy_action_rx, active_skills_clone, shell, ft, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)), child_depth).await;
+                                                            });
+
+                                                            let collect = async {
+                                                                let mut result = String::new();
+                                                                while let Some(msg) = dummy_rx.recv().await {
+                                                                    if msg.role == "system" && msg.content == Some("DONE".to_string()) {
+                                                                        break;
+                                                                    }
+                                                                    if msg.role == "assistant" {
+                                                                        if let Some(content) = msg.content {
+                                                                            result = content;
+                                                                        }
+                                                                    }
+                                                                }
+                                                                result
+                                                            };
+
+                                                            // An agent that never finishes must not hold the
+                                                            // session open forever. Abort it and report what
+                                                            // it produced before the cut-off.
+                                                            let result = match tokio::time::timeout(AGENT_TIMEOUT, collect).await {
+                                                                Ok(r) => r,
+                                                                Err(_) => {
+                                                                    agent.abort();
+                                                                    format!(
+                                                                        "[TIMED OUT after {}s — this agent was stopped and its work may be incomplete]",
+                                                                        AGENT_TIMEOUT.as_secs()
+                                                                    )
+                                                                }
+                                                            };
+                                                            (prompt, result)
+                                                        }));
+                                                    }
+                                                }
+                                                
+                                                let results = futures::future::join_all(futures).await;
+                                                let mut combined_output = refused_note;
+                                                for (i, res) in results.into_iter().enumerate() {
+                                                    match res {
+                                                        Ok((task, out)) => combined_output.push_str(&format!("Agent {} (Task: '{}')\nOutput:\n{}\n\n", i + 1, task, out)),
+                                                        Err(e) => combined_output.push_str(&format!("Agent {} failed to spawn: {}\n\n", i + 1, e)),
+                                                    }
+                                                }
+                                                tool_output = combined_output;
+                                            }
+                                        }
                                     } else {
                                         tool_output = "Unknown tool".to_string();
                                     }
@@ -1878,8 +1936,7 @@ async fn fetch_llm_response(history: Vec<ChatMessage>, api_key: String, tx: mpsc
                                 // Continue the loop to send the tool results back!
                                 continue;
                             }
-                            // Normal response finish
-                            let _ = tx.send(sys_msg("DONE".to_string()));
+                            // Normal response finish. DONE is sent by the drop guard.
                             return;
                         }
                     }
@@ -1895,10 +1952,11 @@ async fn fetch_llm_response(history: Vec<ChatMessage>, api_key: String, tx: mpsc
             }
         }
         
-        // If we hit an error or finish without tools, break the loop
-        let _ = tx.send(sys_msg("DONE".to_string()));
+        // If we hit an error or finish without tools, break the loop.
+        // DONE is sent by the drop guard.
         break;
     }
+    })
 }
 
 async fn run_app<B: Backend<Error = io::Error>>(terminal: &mut Terminal<B>, app: &mut App) -> io::Result<()> {
@@ -1939,16 +1997,15 @@ async fn run_app<B: Backend<Error = io::Error>>(terminal: &mut Terminal<B>, app:
                 let rest_area = Rect { x: x_offset, y: screen_chunks[0].y, width: remaining_width, height: 1 };
                 f.render_widget(Block::default().style(Style::default().bg(Color::Cyan)), rest_area);
 
-                // Network policy indicator, right-aligned. The label says "filtered"
-                // rather than "blocked" on purpose: believing egress is impossible is
-                // what makes someone paste a real URL into a real command.
-                let label = format!(" {} ", app.network_policy.status_label());
+                // Shell policy indicator, right-aligned. It names the tool surface
+                // ("shell: on/off") rather than implying anything about the network,
+                // because the tool surface is all this setting controls.
+                let label = format!(" {} ", app.shell_policy.status_label());
                 let label_width = label.chars().count() as u16;
                 if remaining_width > label_width {
-                    let fg = match app.network_policy {
-                        NetworkPolicy::Unrestricted => Color::Black,
-                        NetworkPolicy::LanOnly => Color::Blue,
-                        NetworkPolicy::NoNetwork => Color::Red,
+                    let fg = match app.shell_policy {
+                        ShellPolicy::Unrestricted => Color::Black,
+                        ShellPolicy::NoShell => Color::Red,
                     };
                     let indicator_area = Rect {
                         x: size.width - label_width,
@@ -2172,9 +2229,9 @@ async fn run_app<B: Backend<Error = io::Error>>(terminal: &mut Terminal<B>, app:
                         "Terminal",
                         "File Explorer",
                         "Git",
-                        if app.network_policy == NetworkPolicy::Unrestricted { "[*] Network: Unrestricted" } else { "[ ] Network: Unrestricted" },
-                        if app.network_policy == NetworkPolicy::LanOnly { "[*] Network: LAN-Only" } else { "[ ] Network: LAN-Only" },
-                        if app.network_policy == NetworkPolicy::NoNetwork { "[*] Network: Offline" } else { "[ ] Network: Offline" },
+                        if app.shell_policy == ShellPolicy::Unrestricted { "[*] Shell: On (unrestricted)" } else { "[ ] Shell: On (unrestricted)" },
+                        if app.shell_policy == ShellPolicy::NoShell { "[*] Shell: Off (no commands)" } else { "[ ] Shell: Off (no commands)" },
+                        if app.auto_approve_tools.load(std::sync::atomic::Ordering::SeqCst) { "[*] Bypass Permissions (Autonomous)" } else { "[ ] Bypass Permissions" },
                     ],
                     4 => vec!["Find in Chat...", "Find File..."],
                     5 => vec!["View Installed Skills...", "Install from URL..."],
@@ -2549,19 +2606,40 @@ async fn run_app<B: Backend<Error = io::Error>>(terminal: &mut Terminal<B>, app:
                                             let history_clone = app.chat_history.clone();
                                             let skills_clone = app.skills.clone();
                                             let active_skills_clone = app.active_skills.clone();
-                                            let network_policy = app.network_policy;
-                                            let file_tracker = app.file_tracker.clone();
+                                            let shell = app.shell_policy;
+                                            let ft = app.file_tracker.clone();
+                                            let auto_approve = app.auto_approve_tools.clone();
                                             let (action_tx, action_rx) = mpsc::unbounded_channel::<bool>();
                                             app.llm_action_tx = Some(action_tx);
-                                            tokio::spawn(async move {
-                                                fetch_llm_response(history_clone, key_clone, tx_clone, skills_clone, action_rx, active_skills_clone, network_policy, file_tracker).await;
+                                            let handle = tokio::spawn(async move {
+                                                // depth 0: this is the session the user is talking to.
+                                                fetch_llm_response(history_clone, key_clone, tx_clone, skills_clone, action_rx, active_skills_clone, shell, ft, auto_approve, 0).await;
                                             });
+                                            app.llm_task_handle = Some(handle);
                                         } else {
                                             app.chat_history.push(sys_msg("Please load a provider key first (Providers -> DeepSeek)".to_string()));
                                         }
                                     }
                                 }
                                 _ => {}
+                            }
+                        } else {
+                            if key.code == KeyCode::Esc {
+                                if let Some(last_time) = app.last_escape_time {
+                                    if last_time.elapsed().as_millis() < 500 {
+                                        if let Some(handle) = app.llm_task_handle.take() {
+                                            handle.abort();
+                                            app.is_waiting_for_llm = false;
+                                            app.chat_history.push(sys_msg("Request aborted by user (Double Esc).".to_string()));
+                                            app.is_dirty = true;
+                                        }
+                                        app.last_escape_time = None;
+                                    } else {
+                                        app.last_escape_time = Some(std::time::Instant::now());
+                                    }
+                                } else {
+                                    app.last_escape_time = Some(std::time::Instant::now());
+                                }
                             }
                         }
                     }
@@ -2668,7 +2746,7 @@ fn get_menu_item_count(menu_idx: usize) -> usize {
         0 => 4, // File
         1 => 5, // Edit
         2 => 4, // Providers
-        3 => 6, // Tools (3 utilities + 3 network policy choices)
+        3 => 6, // Tools (3 utilities + 2 shell policy choices + 1 auto approve)
         4 => 2, // Search
         5 => 2, // Skills
         6 => 2, // Help
@@ -2693,31 +2771,35 @@ fn execute_menu_action(app: &mut App, menu_idx: usize, item_idx: usize) -> bool 
         }
         3 => { // Tools
             let chosen = match item_idx {
-                3 => Some(NetworkPolicy::Unrestricted),
-                4 => Some(NetworkPolicy::LanOnly),
-                5 => Some(NetworkPolicy::NoNetwork),
+                3 => Some(ShellPolicy::Unrestricted),
+                4 => Some(ShellPolicy::NoShell),
                 _ => None,
             };
             if let Some(policy) = chosen {
-                app.network_policy = policy;
+                app.shell_policy = policy;
                 // Say exactly what the mode does and does not do. Overstating it would
                 // invite using real URLs and real secrets on a guarantee that isn't there.
                 let note = match policy {
-                    NetworkPolicy::Unrestricted =>
-                        "Network policy: Unrestricted. Shell commands are not filtered for network access.",
-                    NetworkPolicy::LanOnly =>
-                        "Network policy: LAN-Only. Commands reaching outside loopback/private ranges are refused \
-                         before running. This is a command filter, not a network-level block — egress is still \
-                         physically possible, so don't rely on it with real URLs or secrets.",
-                    NetworkPolicy::NoNetwork =>
-                        "Network policy: Offline. Shell access is withdrawn — run_command is no longer offered, so no \
-                         process can be spawned at all. The agent keeps read_file, list_files, search_files, write_file, \
-                         move_path and create_directory, which are plain filesystem calls inside Fugue with no network code. \
-                         This is enforcement by absence of mechanism, not a filter. Note the remaining limits: writes still \
-                         change your files (each asks for approval), and the conversation itself still travels to the model \
-                         provider, so this stops the agent reaching the network — it does not make the session airtight.",
+                    ShellPolicy::Unrestricted =>
+                        "Shell: on. Commands run unfiltered, with the same filesystem and network access you have. \
+                         Nothing inspects or restricts them, so treat every command you approve as one you are \
+                         running yourself.",
+                    ShellPolicy::NoShell =>
+                        "Shell: off. run_command is no longer offered, so no process can be spawned at all. The agent \
+                         keeps read_file, list_files, search_files, write_file, edit_file, move_path and create_directory, \
+                         which are plain filesystem calls inside Fugue with no network code. This is enforcement by absence \
+                         of mechanism, not a filter — but note its limits: writes still change your files (each asks for \
+                         approval), and the conversation itself still travels to the model provider. It stops the agent \
+                         running things; it does not make the session airtight.",
                 };
                 app.chat_history.push(sys_msg(note.to_string()));
+                app.is_dirty = true;
+            } else if item_idx == 5 {
+                let current = app.auto_approve_tools.load(std::sync::atomic::Ordering::SeqCst);
+                app.auto_approve_tools.store(!current, std::sync::atomic::Ordering::SeqCst);
+                let state = if !current { "ON" } else { "OFF" };
+                let msg = format!("Bypass Permissions mode is now {}. {}", state, if !current { "The agent will execute tools autonomously without prompting for approval." } else { "The agent will ask for approval before mutating the filesystem or running commands." });
+                app.chat_history.push(sys_msg(msg));
                 app.is_dirty = true;
             }
         }
