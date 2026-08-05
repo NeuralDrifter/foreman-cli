@@ -173,6 +173,8 @@ Execute the checklist. New structure grows alongside old; callers migrate increm
 
 If step 3 or 4 fails and the cause isn't an obvious wiring slip, **revert and split the move.** A move that won't go green found a coupling the map missed — usually a hidden dependency. Map it, add a preparatory move (`introduce-seam`, smaller strangler slice), retry.
 
+**Reverting means returning to the last green commit, not editing your way out.** `git checkout -- <path>` restores one file; `git reset --hard` discards all uncommitted changes. Both discard uncommitted work, which is the point — it is why every move gets its own commit. If you are unsure of the commands, or need to recover something you thought was lost, use the `git` skill rather than improvising on a repository mid-campaign.
+
 **Migrating many call sites:** never all at once when the count is large. Route a few callers to the new path, green, commit; repeat. The half-migrated state is fine — that's what the parallel path is for — but it must be *visibly* half-migrated: the plan file says how many callers remain.
 
 ### What breaks when code crosses a module boundary

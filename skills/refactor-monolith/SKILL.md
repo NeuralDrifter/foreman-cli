@@ -188,6 +188,8 @@ This order means every move lands on ground that has already stopped moving. Ext
 
 If step 3 or 4 fails and the cause isn't an obvious wiring slip, **revert and split the move into smaller moves.** A move that keeps failing is telling you a hidden coupling exists that Phase 1 missed — map it (usually shared state), add the preparatory move (`parameterize-globals`, `lift-shared-state`), and retry.
 
+**Reverting means going back to the last green commit, not editing your way out.** `git checkout -- <path>` restores one file; `git reset --hard` discards every uncommitted change in the tree. Both throw away uncommitted work, which is exactly what you want here and exactly why the per-move commits exist. If you are unsure of the commands or need to recover something you thought was lost, use the `git` skill — do not improvise with a half-remembered command on a repository mid-campaign.
+
 ### What breaks when code crosses a module boundary
 
 Extraction converts implicit same-file access into an explicit interface. Everything the moved code *offers* now needs a deliberate decision about who may touch it, and everything the moved code *used* must travel with it or be imported. Expect all three of these on almost every move:
