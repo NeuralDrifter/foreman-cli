@@ -719,6 +719,27 @@ impl FileTracker {
         }
         Ok(())
     }
+
+    /// Like check_seen, but for one specific line range: the file must be
+    /// current AND lines start..=end must have been read this session. Exists
+    /// for the line-range tools, where a number given blind cuts the wrong
+    /// code without anything looking amiss.
+    fn check_range_seen(&self, path: &str, current: &str, start: usize, end: usize) -> Result<(), String> {
+        self.check_seen(path, current, false)?;
+        let rec = self.reads.get(&tracker_key(path)).unwrap();
+        // Covered ranges are merged, so containment in a single interval is the
+        // complete test.
+        if rec.covered.iter().any(|&(s, e)| s <= start && end <= e) {
+            Ok(())
+        } else {
+            Err(format!(
+                "REFUSED: lines {}-{} of '{}' have not all been read in this session, so they cannot be \
+                 copied or deleted by line number — operating on unread lines cuts blind. \
+                 Call read_file on that range first.",
+                start, end, path
+            ))
+        }
+    }
 }
 
 /// Net open-minus-close counts for the three bracket kinds.
@@ -1089,6 +1110,215 @@ fn tool_edit_file(args: &serde_json::Value, tracker: &std::sync::Arc<std::sync::
     }
 }
 
+/// A file's lines plus what is needed to reassemble it byte-faithfully: the
+/// line-ending convention and whether the file ends with a newline. The
+/// line-range tools exist to replace shell splicing, so they must never be the
+/// thing that introduces line-ending drift.
+struct FileLines {
+    lines: Vec<String>,
+    crlf: bool,
+    trailing_newline: bool,
+}
+
+fn split_file_lines(content: &str) -> FileLines {
+    FileLines {
+        lines: content.lines().map(|l| l.to_string()).collect(),
+        crlf: content.contains("\r\n"),
+        trailing_newline: content.ends_with('\n'),
+    }
+}
+
+fn join_file_lines(f: &FileLines) -> String {
+    let term = if f.crlf { "\r\n" } else { "\n" };
+    let mut out = f.lines.join(term);
+    if f.trailing_newline && !f.lines.is_empty() {
+        out.push_str(term);
+    }
+    out
+}
+
+/// Does the file use both conventions? Such a file has no single convention to
+/// preserve, so rejoining necessarily normalises every line — a whole-file byte
+/// change from a request about a few lines. The caller says so rather than
+/// letting it happen silently, matching what edit_file already does when it
+/// retargets a snippet's endings.
+fn has_mixed_endings(s: &str) -> bool {
+    let crlf = s.matches("\r\n").count();
+    crlf > 0 && s.matches('\n').count() > crlf
+}
+
+fn normalisation_note(original: &str) -> &'static str {
+    if has_mixed_endings(original) {
+        " NOTE: this file contained mixed line endings (both CRLF and bare LF); every line now ends \
+         CRLF, so lines outside your range changed bytes too. Something has probably rewritten this \
+         file through the shell."
+    } else {
+        ""
+    }
+}
+
+/// Parse `start_line`/`end_line` (1-based, inclusive) and validate them against
+/// the file's real extent, which the error states so the model can correct
+/// without another probing round.
+fn parse_line_range(args: &serde_json::Value, line_count: usize, path: &str) -> Result<(usize, usize), String> {
+    let start = args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let end = args.get("end_line").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    if start < 1 || end < start || end > line_count {
+        return Err(format!(
+            "Error: invalid range {}-{} for '{}', which has {} lines. start_line and end_line are \
+             1-based and inclusive, with start_line <= end_line <= the line count.",
+            start, end, path, line_count
+        ));
+    }
+    Ok((start, end))
+}
+
+fn tool_copy_lines(args: &serde_json::Value, tracker: &std::sync::Arc<std::sync::Mutex<FileTracker>>) -> String {
+    let (Some(source), Some(dest)) = (
+        args.get("source").and_then(|v| v.as_str()),
+        args.get("dest").and_then(|v| v.as_str()),
+    ) else {
+        return "Error: 'source' and 'dest' are required".to_string();
+    };
+    // Copying a block into the file it came from would make the success
+    // message's promise false: the source WOULD change, and every line after an
+    // insertion point shifts, so the remembered numbers for the paired
+    // delete_lines now name different code. Nothing downstream would catch it —
+    // the write marks the new content fully read, so the staleness and coverage
+    // gates pass on the way to cutting the wrong lines.
+    if tracker_key(source) == tracker_key(dest) {
+        return format!(
+            "Error: 'source' and 'dest' are the same file ('{}'). copy_lines moves a block BETWEEN files; \
+             copying within one file would shift the very line numbers you would then pass to delete_lines. \
+             To duplicate a block in place, use edit_file.",
+            source
+        );
+    }
+    let src_content = match std::fs::read_to_string(source) {
+        Ok(c) => c,
+        Err(e) => return format!("Error reading '{}': {}", source, e),
+    };
+    let src = split_file_lines(&src_content);
+    let (start, end) = match parse_line_range(args, src.lines.len(), source) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    {
+        let guard = tracker.lock().unwrap();
+        if let Err(e) = guard.check_range_seen(source, &src_content, start, end) {
+            return e;
+        }
+    }
+
+    let dest_existing = std::fs::read_to_string(dest).ok();
+    let mut note = String::new();
+    let mut out_file = match &dest_existing {
+        Some(old) => {
+            {
+                let guard = tracker.lock().unwrap();
+                if let Err(e) = guard.check_seen(dest, old, false) {
+                    return e;
+                }
+            }
+            match backup_file(dest, old) {
+                Some(p) => note = format!(" Previous content backed up to {}.", p.display()),
+                None => note = " WARNING: could not write a backup of the previous content.".to_string(),
+            }
+            split_file_lines(old)
+        }
+        // A new destination inherits the source's conventions.
+        None => FileLines { lines: Vec::new(), crlf: src.crlf, trailing_newline: true },
+    };
+
+    let insert_at = match args.get("dest_line").and_then(|v| v.as_u64()) {
+        Some(n) => {
+            let n = n as usize;
+            if n < 1 || n > out_file.lines.len() + 1 {
+                return format!(
+                    "Error: dest_line {} is out of range for '{}', which has {} lines. It is 1-based and \
+                     the block is inserted BEFORE that line; omit dest_line to append at the end.",
+                    n, dest, out_file.lines.len()
+                );
+            }
+            n - 1
+        }
+        None => out_file.lines.len(),
+    };
+
+    let block = src.lines[start - 1..end].to_vec();
+    let copied = block.len();
+    out_file.lines.splice(insert_at..insert_at, block);
+    let new_content = join_file_lines(&out_file);
+    match std::fs::write(dest, &new_content) {
+        Ok(()) => {
+            if let Ok(mut guard) = tracker.lock() {
+                let lines = new_content.lines().count();
+                guard.note_read(dest, &new_content, 1, lines.max(1));
+            }
+            format!(
+                "Copied lines {}-{} of {} ({} lines) into {} at line {} ({} lines there now). \
+                 The source is unchanged — after verifying the copy, remove the block there with delete_lines.{}{}",
+                start,
+                end,
+                source,
+                copied,
+                dest,
+                insert_at + 1,
+                out_file.lines.len(),
+                note,
+                dest_existing.as_deref().map(normalisation_note).unwrap_or("")
+            )
+        }
+        Err(e) => format!("Error writing '{}': {}", dest, e),
+    }
+}
+
+fn tool_delete_lines(args: &serde_json::Value, tracker: &std::sync::Arc<std::sync::Mutex<FileTracker>>) -> String {
+    let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
+        return "Error: 'path' is required".to_string();
+    };
+    let content = match std::fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(e) => return format!("Error reading '{}': {}", path, e),
+    };
+    let mut f = split_file_lines(&content);
+    let (start, end) = match parse_line_range(args, f.lines.len(), path) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    {
+        let guard = tracker.lock().unwrap();
+        if let Err(e) = guard.check_range_seen(path, &content, start, end) {
+            return e;
+        }
+    }
+    let note = match backup_file(path, &content) {
+        Some(p) => format!(" Previous content backed up to {}.", p.display()),
+        None => " WARNING: could not write a backup of the previous content.".to_string(),
+    };
+    f.lines.drain(start - 1..end);
+    let new_content = join_file_lines(&f);
+    match std::fs::write(path, &new_content) {
+        Ok(()) => {
+            if let Ok(mut guard) = tracker.lock() {
+                let lines = new_content.lines().count();
+                guard.note_read(path, &new_content, 1, lines.max(1));
+            }
+            format!(
+                "Deleted lines {}-{} of {} ({} lines removed; {} remain).{}{}",
+                start,
+                end,
+                path,
+                end - start + 1,
+                f.lines.len(),
+                note,
+                normalisation_note(&content)
+            )
+        }
+        Err(e) => format!("Error writing '{}': {}", path, e),
+    }
+}
+
 fn tool_move_path(args: &serde_json::Value) -> String {
     let (Some(from), Some(to)) = (
         args.get("from").and_then(|v| v.as_str()),
@@ -1121,7 +1351,10 @@ fn tool_create_directory(args: &serde_json::Value) -> String {
 
 /// Tools that change the filesystem, and so route through the approval popup.
 fn tool_mutates_filesystem(name: &str) -> bool {
-    matches!(name, "write_file" | "edit_file" | "move_path" | "create_directory")
+    matches!(
+        name,
+        "write_file" | "edit_file" | "copy_lines" | "delete_lines" | "move_path" | "create_directory"
+    )
 }
 
 fn get_tools(policy: ShellPolicy, depth: u8) -> Vec<Tool> {
@@ -1256,6 +1489,41 @@ fn get_tools(policy: ShellPolicy, depth: u8) -> Vec<Tool> {
                     "content": { "type": "string" }
                 },
                 "required": ["path", "content"]
+            }),
+        ),
+        func(
+            "copy_lines",
+            "Copy an inclusive line range from one file into another verbatim (line endings adapted to the \
+             destination's convention) — the right tool for relocating a big block during refactoring, instead \
+             of retyping it into edit_file (transcription typos) or regenerating it with write_file (truncation \
+             risk). The copied range must have been read this session. Creates the destination if missing; \
+             inserts before dest_line, or appends when dest_line is omitted. To MOVE a block: copy_lines, verify \
+             the result, then delete_lines on the source. Requires user approval.".to_string(),
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string", "description": "File to copy from (unchanged by this call)" },
+                    "start_line": { "type": "integer", "description": "First line to copy (1-based, inclusive)" },
+                    "end_line": { "type": "integer", "description": "Last line to copy (1-based, inclusive)" },
+                    "dest": { "type": "string", "description": "File to copy into; created if missing" },
+                    "dest_line": { "type": "integer", "description": "Insert before this 1-based line of dest; omit to append at the end" }
+                },
+                "required": ["source", "start_line", "end_line", "dest"]
+            }),
+        ),
+        func(
+            "delete_lines",
+            "Delete an inclusive line range from a file (1-based). The range must have been read this session, \
+             and the previous content is backed up automatically. Pairs with copy_lines to move a block between \
+             files. Requires user approval.".to_string(),
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "start_line": { "type": "integer", "description": "First line to delete (1-based, inclusive)" },
+                    "end_line": { "type": "integer", "description": "Last line to delete (1-based, inclusive)" }
+                },
+                "required": ["path", "start_line", "end_line"]
             }),
         ),
         func(
@@ -1410,7 +1678,7 @@ mod tool_surface_tests {
 
     #[test]
     fn mutating_tools_are_gated() {
-        for name in ["write_file", "edit_file", "move_path", "create_directory"] {
+        for name in ["write_file", "edit_file", "copy_lines", "delete_lines", "move_path", "create_directory"] {
             assert!(tool_mutates_filesystem(name), "{name} must require approval");
         }
         for name in ["read_file", "list_files", "search_files"] {
@@ -1980,6 +2248,235 @@ mod edit_safety_tests {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Line-range relocation.
+//
+// Born from a refactor campaign that had to move multi-hundred-line blocks
+// between files with nothing but exact-match edits and whole-file writes: the
+// exact-matches failed on invisible bytes, a 1,100-line write was truncated by
+// the output budget, and the model fell back to splicing files through the
+// shell — outside every safety guard this file builds. copy_lines and
+// delete_lines are that splice done properly: byte-faithful, read-gated,
+// backed up, and available to No-Shell agents.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod line_range_tests {
+    use super::*;
+
+    fn arc_tracker() -> std::sync::Arc<std::sync::Mutex<FileTracker>> {
+        std::sync::Arc::new(std::sync::Mutex::new(FileTracker::default()))
+    }
+
+    /// Write a file, then mark it fully read in the tracker — the state a model
+    /// is in after an honest read_file.
+    fn write_and_read(dir: &std::path::Path, name: &str, content: &str, t: &std::sync::Arc<std::sync::Mutex<FileTracker>>) -> String {
+        let p = dir.join(name);
+        std::fs::write(&p, content).unwrap();
+        let path = p.to_string_lossy().to_string();
+        t.lock().unwrap().note_read(&path, content, 1, content.lines().count().max(1));
+        path
+    }
+
+    fn temp(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_block_moves_between_files_without_being_retyped() {
+        let dir = temp("fugue_lines_move_test");
+        let t = arc_tracker();
+        let src = write_and_read(&dir, "src.rs", "line one\nline two\nline three\nline four\nline five\n", &t);
+        let dest = dir.join("dest.rs").to_string_lossy().to_string();
+
+        let out = tool_copy_lines(
+            &serde_json::json!({"source": src, "start_line": 2, "end_line": 4, "dest": dest}),
+            &t,
+        );
+        assert!(out.starts_with("Copied"), "{out}");
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "line two\nline three\nline four\n");
+
+        let out = tool_delete_lines(&serde_json::json!({"path": src, "start_line": 2, "end_line": 4}), &t);
+        assert!(out.starts_with("Deleted"), "{out}");
+        assert!(out.contains("backed up"), "deletion must be recoverable: {out}");
+        assert_eq!(std::fs::read_to_string(&src).unwrap(), "line one\nline five\n");
+    }
+
+    /// The copied block adopts the destination's line-ending convention, so a
+    /// move between an LF file and a CRLF file cannot produce a mixed file.
+    #[test]
+    fn copied_lines_adopt_the_destinations_line_endings() {
+        let dir = temp("fugue_lines_crlf_test");
+        let t = arc_tracker();
+        let src = write_and_read(&dir, "src.rs", "alpha\nbeta\n", &t);
+        let dest = write_and_read(&dir, "dest.rs", "one\r\ntwo\r\n", &t);
+
+        let out = tool_copy_lines(
+            &serde_json::json!({"source": src, "start_line": 1, "end_line": 2, "dest": dest, "dest_line": 2}),
+            &t,
+        );
+        assert!(out.starts_with("Copied"), "{out}");
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "one\r\nalpha\r\nbeta\r\ntwo\r\n");
+    }
+
+    /// Deleting from a CRLF file keeps it CRLF — the drift that once made every
+    /// subsequent exact-match edit fail invisibly.
+    #[test]
+    fn deletion_preserves_the_files_line_endings() {
+        let dir = temp("fugue_lines_delete_crlf_test");
+        let t = arc_tracker();
+        let p = write_and_read(&dir, "f.rs", "a\r\nb\r\nc\r\nd\r\n", &t);
+
+        let out = tool_delete_lines(&serde_json::json!({"path": p, "start_line": 2, "end_line": 3}), &t);
+        assert!(out.starts_with("Deleted"), "{out}");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "a\r\nd\r\n");
+    }
+
+    /// Read-before-cut: a range that was never read cannot be copied or
+    /// deleted. Line numbers given blind move the wrong code silently.
+    #[test]
+    fn an_unread_range_cannot_be_relocated() {
+        let dir = temp("fugue_lines_unread_test");
+        let t = arc_tracker();
+        let p = dir.join("f.rs");
+        std::fs::write(&p, "a\nb\nc\n").unwrap();
+        let path = p.to_string_lossy().to_string();
+        // Only line 1 was read; lines 2-3 are unseen.
+        t.lock().unwrap().note_read(&path, "a\nb\nc\n", 1, 1);
+
+        let dest = dir.join("d.rs").to_string_lossy().to_string();
+        let out = tool_copy_lines(
+            &serde_json::json!({"source": path, "start_line": 2, "end_line": 3, "dest": dest}),
+            &t,
+        );
+        assert!(out.starts_with("REFUSED"), "{out}");
+        assert!(out.contains("read"), "must say how to proceed: {out}");
+
+        let out = tool_delete_lines(&serde_json::json!({"path": path, "start_line": 2, "end_line": 3}), &t);
+        assert!(out.starts_with("REFUSED"), "{out}");
+    }
+
+    /// A stale view refuses, same as edit_file: line numbers into a file that
+    /// changed since the read would cut the wrong lines.
+    #[test]
+    fn a_stale_view_refuses_line_operations() {
+        let dir = temp("fugue_lines_stale_test");
+        let t = arc_tracker();
+        let p = write_and_read(&dir, "f.rs", "a\nb\nc\n", &t);
+        std::fs::write(&p, "a\nCHANGED\nc\n").unwrap();
+
+        let out = tool_delete_lines(&serde_json::json!({"path": p, "start_line": 2, "end_line": 2}), &t);
+        assert!(out.starts_with("REFUSED"), "{out}");
+        assert!(out.contains("stale") || out.contains("changed"), "{out}");
+    }
+
+    #[test]
+    fn nonsense_ranges_are_refused_with_the_files_real_extent() {
+        let dir = temp("fugue_lines_range_test");
+        let t = arc_tracker();
+        let p = write_and_read(&dir, "f.rs", "a\nb\nc\n", &t);
+        let dest = dir.join("d.rs").to_string_lossy().to_string();
+
+        for bad in [
+            serde_json::json!({"source": p, "start_line": 0, "end_line": 2, "dest": dest}),
+            serde_json::json!({"source": p, "start_line": 3, "end_line": 2, "dest": dest}),
+            serde_json::json!({"source": p, "start_line": 1, "end_line": 99, "dest": dest}),
+        ] {
+            let out = tool_copy_lines(&bad, &t);
+            assert!(out.starts_with("Error"), "{out}");
+            assert!(out.contains("3 lines"), "must state the file's real extent: {out}");
+        }
+    }
+
+    /// Copying a block into the file it came from is refused. The success
+    /// message promises "the source is unchanged", and the paired delete_lines
+    /// step depends on that: insert above the block and every later line shifts,
+    /// so the model's remembered numbers now name the wrong code. Nothing would
+    /// catch it either — the write marks the new content fully read, so the
+    /// staleness and coverage gates both pass on the way to deleting the wrong
+    /// lines. Duplicating inside one file is edit_file's job.
+    #[test]
+    fn copying_a_block_into_its_own_file_is_refused() {
+        let dir = temp("fugue_lines_selfcopy_test");
+        let t = arc_tracker();
+        let p = write_and_read(&dir, "f.rs", "a\nb\nc\n", &t);
+
+        let out = tool_copy_lines(
+            &serde_json::json!({"source": p, "start_line": 1, "end_line": 2, "dest": p, "dest_line": 1}),
+            &t,
+        );
+        assert!(out.starts_with("Error"), "{out}");
+        assert!(out.contains("same file"), "must name the reason: {out}");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "a\nb\nc\n", "nothing written");
+    }
+
+    /// The same file named two ways is still the same file.
+    #[test]
+    fn self_copy_is_caught_through_a_different_spelling() {
+        let dir = temp("fugue_lines_selfcopy_alias_test");
+        let t = arc_tracker();
+        let p = write_and_read(&dir, "f.rs", "a\nb\n", &t);
+        let alias = dir.join(".").join("f.rs").to_string_lossy().to_string();
+
+        let out = tool_copy_lines(
+            &serde_json::json!({"source": p, "start_line": 1, "end_line": 1, "dest": alias}),
+            &t,
+        );
+        assert!(out.starts_with("Error"), "{out}");
+        assert!(out.contains("same file"), "{out}");
+    }
+
+    /// A file with both conventions has no single convention to preserve, so
+    /// rejoining normalises every line — a whole-file byte change from a
+    /// one-line request. edit_file already discloses ending retargeting; these
+    /// tools must be equally honest rather than silently rewriting the rest.
+    /// The asserted phrase must not appear in the temp path, or the test passes
+    /// on its own directory name and can never fail.
+    const NORMALISE_NOTE: &str = "mixed line endings";
+
+    #[test]
+    fn normalising_a_file_of_both_conventions_is_disclosed() {
+        let dir = temp("fugue_lines_bothconv_test");
+        let t = arc_tracker();
+        let p = write_and_read(&dir, "f.rs", "a\r\nb\nc\r\nd\r\n", &t);
+        assert!(!p.contains(NORMALISE_NOTE), "path must not satisfy the assertion: {p}");
+
+        let out = tool_delete_lines(&serde_json::json!({"path": p, "start_line": 2, "end_line": 2}), &t);
+        assert!(out.starts_with("Deleted"), "{out}");
+        assert!(out.contains(NORMALISE_NOTE), "must disclose the whole-file normalisation: {out}");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "a\r\nc\r\nd\r\n");
+    }
+
+    /// ...and a file with one consistent convention gets no such note, so the
+    /// warning stays meaningful.
+    #[test]
+    fn a_consistent_file_gets_no_normalisation_note() {
+        let dir = temp("fugue_lines_uniform_test");
+        let t = arc_tracker();
+        let p = write_and_read(&dir, "f.rs", "a\r\nb\r\nc\r\n", &t);
+
+        let out = tool_delete_lines(&serde_json::json!({"path": p, "start_line": 2, "end_line": 2}), &t);
+        assert!(!out.contains(NORMALISE_NOTE), "no note when there is nothing to disclose: {out}");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "a\r\nc\r\n");
+    }
+
+    /// The whole point: both tools are plain std::fs work, so No-Shell
+    /// dispatched agents get them — the shell-splice workaround they never had.
+    #[test]
+    fn line_tools_are_offered_without_a_shell_and_gated_like_writes() {
+        let names: Vec<String> = get_tools(ShellPolicy::NoShell, 1)
+            .into_iter()
+            .map(|t| t.function.name)
+            .collect();
+        assert!(names.contains(&"copy_lines".to_string()));
+        assert!(names.contains(&"delete_lines".to_string()));
+        assert!(tool_mutates_filesystem("copy_lines"), "copy_lines writes the destination");
+        assert!(tool_mutates_filesystem("delete_lines"));
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
@@ -2239,6 +2736,19 @@ fn fetch_llm_response(
                                                         Err(e) => format!("edit_file: {} (malformed: {})", path, e),
                                                     }
                                                 }
+                                                "copy_lines" => format!(
+                                                    "copy_lines: {} lines {}-{} -> {}",
+                                                    args.get("source").and_then(|v| v.as_str()).unwrap_or("?"),
+                                                    args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(0),
+                                                    args.get("end_line").and_then(|v| v.as_u64()).unwrap_or(0),
+                                                    args.get("dest").and_then(|v| v.as_str()).unwrap_or("?")
+                                                ),
+                                                "delete_lines" => format!(
+                                                    "delete_lines: {} lines {}-{}",
+                                                    args.get("path").and_then(|v| v.as_str()).unwrap_or("?"),
+                                                    args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(0),
+                                                    args.get("end_line").and_then(|v| v.as_u64()).unwrap_or(0)
+                                                ),
                                                 "move_path" => format!(
                                                     "move_path: {} -> {}",
                                                     args.get("from").and_then(|v| v.as_str()).unwrap_or("?"),
@@ -2272,6 +2782,8 @@ fn fetch_llm_response(
                                                 tool_output = match call.function.name.as_str() {
                                                     "write_file" => tool_write_file(&args, &file_tracker),
                                                     "edit_file" => tool_edit_file(&args, &file_tracker),
+                                                    "copy_lines" => tool_copy_lines(&args, &file_tracker),
+                                                    "delete_lines" => tool_delete_lines(&args, &file_tracker),
                                                     "move_path" => tool_move_path(&args),
                                                     _ => tool_create_directory(&args),
                                                 };
@@ -2283,6 +2795,8 @@ fn fetch_llm_response(
                                                         tool_output = match call.function.name.as_str() {
                                                             "write_file" => tool_write_file(&args, &file_tracker),
                                                             "edit_file" => tool_edit_file(&args, &file_tracker),
+                                                            "copy_lines" => tool_copy_lines(&args, &file_tracker),
+                                                            "delete_lines" => tool_delete_lines(&args, &file_tracker),
                                                             "move_path" => tool_move_path(&args),
                                                             _ => tool_create_directory(&args),
                                                         };
