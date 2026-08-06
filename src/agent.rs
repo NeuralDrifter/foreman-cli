@@ -112,6 +112,19 @@ fn summarize_mutation(name: &str, args: &serde_json::Value) -> String {
     }
 }
 
+/// Run `cmd` via PowerShell 5.1 and return its stdout followed by its stderr,
+/// or a short error message if the process could not be started.
+fn execute_command(cmd: &str) -> String {
+    match Command::new("powershell").arg("-Command").arg(cmd).output() {
+        Ok(output) => {
+            let mut out = String::from_utf8_lossy(&output.stdout).to_string();
+            out.push_str(&String::from_utf8_lossy(&output.stderr));
+            out
+        }
+        Err(_) => "Failed to run command".to_string(),
+    }
+}
+
 // Background task to talk to DeepSeek
 pub(crate) fn fetch_llm_response(
     history: Vec<ChatMessage>, 
@@ -301,33 +314,20 @@ pub(crate) fn fetch_llm_response(
                                                 if let Some(reason) = blocked_reason {
                                                     let _ = tx.send(sys_msg(format!("BLOCKED: {}", cmd)));
                                                     tool_output = reason;
+                                                } else if auto_approve_tools.load(std::sync::atomic::Ordering::SeqCst) {
+                                                    let _ = tx.send(sys_msg(format!("AUTO_APPROVED: {}", cmd)));
+                                                    tool_output = execute_command(cmd);
                                                 } else {
-                                                    if auto_approve_tools.load(std::sync::atomic::Ordering::SeqCst) {
-                                                        let _ = tx.send(sys_msg(format!("AUTO_APPROVED: {}", cmd)));
-                                                        if let Ok(output) = Command::new("powershell").arg("-Command").arg(cmd).output() {
-                                                            tool_output = String::from_utf8_lossy(&output.stdout).to_string();
-                                                            tool_output.push_str(&String::from_utf8_lossy(&output.stderr));
+                                                    let _ = tx.send(sys_msg(format!("PERMISSION_REQUEST: {}", cmd)));
+                                                    tool_output = if let Some(approved) = action_rx.recv().await {
+                                                        if approved {
+                                                            execute_command(cmd)
                                                         } else {
-                                                            tool_output = "Failed to run command".to_string();
+                                                            "Command execution denied by user.".to_string()
                                                         }
                                                     } else {
-                                                        let _ = tx.send(sys_msg(format!("PERMISSION_REQUEST: {}", cmd)));
-                                                        
-                                                        if let Some(approved) = action_rx.recv().await {
-                                                            if approved {
-                                                                if let Ok(output) = Command::new("powershell").arg("-Command").arg(cmd).output() {
-                                                                    tool_output = String::from_utf8_lossy(&output.stdout).to_string();
-                                                                    tool_output.push_str(&String::from_utf8_lossy(&output.stderr));
-                                                                } else {
-                                                                    tool_output = "Failed to run command".to_string();
-                                                                }
-                                                            } else {
-                                                                tool_output = "Command execution denied by user.".to_string();
-                                                            }
-                                                        } else {
-                                                            tool_output = "Command execution aborted.".to_string();
-                                                        }
-                                                    }
+                                                        "Command execution aborted.".to_string()
+                                                    };
                                                 }
                                             }
                                         }
