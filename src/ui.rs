@@ -227,6 +227,59 @@ fn tool_menu_items(app: &App) -> Vec<String> {
     ]
 }
 
+/// Draw the menu-bar row: each menu button, the leftover bar background, and the
+/// right-aligned shell-policy indicator. Records where the buttons landed so the
+/// input loop can hit-test mouse clicks against them.
+fn render_menu_bar(f: &mut Frame<'_>, app: &mut App, menu_titles: &[&str], screen_chunks: &[Rect], size: Rect) {
+    let mut x_offset = screen_chunks[0].x;
+    let mut button_areas: Vec<Rect> = Vec::new();
+
+    for (i, title) in menu_titles.iter().enumerate() {
+        let width = title.len() as u16;
+        let area = Rect { x: x_offset, y: screen_chunks[0].y, width, height: 1 };
+        button_areas.push(area);
+
+        let is_active = app.active_menu_index == Some(i);
+        let bg = if is_active { Color::Blue } else { Color::Cyan };
+        let fg = if is_active { Color::White } else { Color::Black };
+
+        let p = Paragraph::new(*title).style(Style::default().bg(bg).fg(fg));
+        f.render_widget(p, area);
+        x_offset += width;
+    }
+
+    let remaining_width = size.width.saturating_sub(x_offset);
+    if remaining_width > 0 {
+        let rest_area = Rect { x: x_offset, y: screen_chunks[0].y, width: remaining_width, height: 1 };
+        f.render_widget(Block::default().style(Style::default().bg(Color::Cyan)), rest_area);
+
+        // Shell policy indicator, right-aligned. It names the tool surface
+        // ("shell: on/off") rather than implying anything about the network,
+        // because the tool surface is all this setting controls.
+        let label = format!(" {} ", app.shell_policy.status_label());
+        let label_width = label.chars().count() as u16;
+        if remaining_width > label_width {
+            let fg = match app.shell_policy {
+                ShellPolicy::Unrestricted => Color::Black,
+                ShellPolicy::NoShell => Color::Red,
+            };
+            let indicator_area = Rect {
+                x: size.width - label_width,
+                y: screen_chunks[0].y,
+                width: label_width,
+                height: 1,
+            };
+            f.render_widget(
+                Paragraph::new(label).style(
+                    Style::default().bg(Color::Cyan).fg(fg).add_modifier(Modifier::BOLD),
+                ),
+                indicator_area,
+            );
+        }
+    }
+    app.menu_button_areas = button_areas;
+}
+
 /// Render the open dropdown below its menu button.
 fn render_dropdown(f: &mut Frame<'_>, app: &mut App) {
     let Some(menu_idx) = app.active_menu_index else { return };
@@ -349,53 +402,7 @@ pub(crate) async fn run_app<B: Backend<Error = io::Error>>(terminal: &mut Termin
                 .split(size);
                 
             // --- 1. Dynamic DOS-Style Menu Bar ---
-            let mut x_offset = screen_chunks[0].x;
-            let mut button_areas = Vec::new();
-            
-            for (i, title) in menu_titles.iter().enumerate() {
-                let width = title.len() as u16;
-                let area = Rect { x: x_offset, y: screen_chunks[0].y, width, height: 1 };
-                button_areas.push(area);
-                
-                let is_active = app.active_menu_index == Some(i);
-                let bg = if is_active { Color::Blue } else { Color::Cyan };
-                let fg = if is_active { Color::White } else { Color::Black };
-                
-                let p = Paragraph::new(*title).style(Style::default().bg(bg).fg(fg));
-                f.render_widget(p, area);
-                x_offset += width;
-            }
-            
-            let remaining_width = size.width.saturating_sub(x_offset);
-            if remaining_width > 0 {
-                let rest_area = Rect { x: x_offset, y: screen_chunks[0].y, width: remaining_width, height: 1 };
-                f.render_widget(Block::default().style(Style::default().bg(Color::Cyan)), rest_area);
-
-                // Shell policy indicator, right-aligned. It names the tool surface
-                // ("shell: on/off") rather than implying anything about the network,
-                // because the tool surface is all this setting controls.
-                let label = format!(" {} ", app.shell_policy.status_label());
-                let label_width = label.chars().count() as u16;
-                if remaining_width > label_width {
-                    let fg = match app.shell_policy {
-                        ShellPolicy::Unrestricted => Color::Black,
-                        ShellPolicy::NoShell => Color::Red,
-                    };
-                    let indicator_area = Rect {
-                        x: size.width - label_width,
-                        y: screen_chunks[0].y,
-                        width: label_width,
-                        height: 1,
-                    };
-                    f.render_widget(
-                        Paragraph::new(label).style(
-                            Style::default().bg(Color::Cyan).fg(fg).add_modifier(Modifier::BOLD),
-                        ),
-                        indicator_area,
-                    );
-                }
-            }
-            app.menu_button_areas = button_areas;
+            render_menu_bar(f, app, &menu_titles, &screen_chunks, size);
 
             // --- 2. Main Chat Area & Input Box ---
             let chat_chunks = Layout::default()
