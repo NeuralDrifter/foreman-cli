@@ -105,7 +105,7 @@ Acyclic (verified by inspection of every `use crate::`).
      agent calls it. + characterization test pinning the slice/read-tracking rule.
   3. [x] extract-shared-kernel: the signal-prefix constants into one module.
   4. [x] dedup-mutating-set: summarize_mutation derives from the file_tools list.
-  5. tidy-dispatch-chain: extract remaining per-tool bodies to named helpers.
+  5. [x] tidy-dispatch-chain: extract remaining per-tool bodies to named helpers.
   6. consolidate: verify dependency rule, run build+test from clean, close plan.
 
 ## Decisions & Discoveries
@@ -125,3 +125,11 @@ Acyclic (verified by inspection of every `use crate::`).
   mutating-tool set (write/edit/copy/delete/move/create) is now enumerated in
   exactly one module with the `tool_*` handlers it names. agent.rs keeps only the
   approval orchestration around the dispatch call.
+- 2026-08-05: move 5 — the tool-dispatch chain in fetch_llm_response now reads as
+  a thin router: each branch is a 1-3 line call to a named helper. Extracted
+  `run_command_tool` (approval gate + NoShell backstop), `activate_skill_tool`,
+  `deactivate_skill_tool`. The `dispatch_agents` branch stays inline: it is the
+  self-recursive fan-out core that captures nearly every loop local (api_key,
+  skills, active_skills, shell_policy, file_tracker, depth, tx, action_rx);
+  hoisting it would mean a large-and-growing parameter bundle, i.e. replacing one
+  smell with another. Noted, deliberately not changed this pass.

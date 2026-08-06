@@ -55,6 +55,82 @@ fn execute_command(cmd: &str) -> String {
     }
 }
 
+/// Run a `run_command` tool call through the approval gate and return its output.
+///
+/// The No-Shell branch is a backstop, not the primary defence: No-Shell does not
+/// offer this tool at all, but a model working from history recorded before the
+/// switch may still call it, so we refuse here too rather than depend on the
+/// model noticing the tool list changed.
+async fn run_command_tool(
+    cmd: &str,
+    shell_policy: ShellPolicy,
+    auto_approve_tools: &std::sync::atomic::AtomicBool,
+    action_rx: &mut mpsc::UnboundedReceiver<bool>,
+    tx: &mpsc::UnboundedSender<ChatMessage>,
+) -> String {
+    if shell_policy == ShellPolicy::NoShell {
+        let _ = tx.send(sys_msg(format!("{}{}", BLOCKED, cmd)));
+        return "BLOCKED: No-Shell mode is active. The run_command tool has been \
+                withdrawn, so no command can be run at all. \
+                Use read_file, list_files, search_files, write_file, move_path and create_directory, \
+                or ask the user to turn the shell back on if you genuinely need one."
+            .to_string();
+    }
+    if auto_approve_tools.load(std::sync::atomic::Ordering::SeqCst) {
+        let _ = tx.send(sys_msg(format!("{}{}", AUTO_APPROVED, cmd)));
+        execute_command(cmd)
+    } else {
+        let _ = tx.send(sys_msg(format!("{}{}", PERMISSION_REQUEST, cmd)));
+        if let Some(approved) = action_rx.recv().await {
+            if approved {
+                execute_command(cmd)
+            } else {
+                "Command execution denied by user.".to_string()
+            }
+        } else {
+            "Command execution aborted.".to_string()
+        }
+    }
+}
+
+/// Activate a skill by (near-)name, mutating `active_skills` and notifying the
+/// UI through `tx`. Returns the tool output.
+fn activate_skill_tool(
+    name: &str,
+    skills: &[Skill],
+    active_skills: &mut Vec<String>,
+    tx: &mpsc::UnboundedSender<ChatMessage>,
+) -> String {
+    match resolve_skill_name(skills, name) {
+        Some(resolved) => {
+            if !active_skills.contains(&resolved) {
+                active_skills.push(resolved.clone());
+            }
+            let _ = tx.send(sys_msg(format!("{}{}", SKILL_ACTIVATE, resolved)));
+            format!("Skill '{}' is now ACTIVE and fully loaded in context. Your system prompt has been dynamically updated.", resolved)
+        }
+        None => format!(
+            "ERROR: no skill named '{}' is installed. NOTHING was activated and you do NOT have its instructions. Installed skills: [{}]. Call activate_skill again using an exact name from that list.",
+            name,
+            installed_skill_names(skills)
+        ),
+    }
+}
+
+/// Deactivate a skill, mutating `active_skills` and notifying the UI. Returns
+/// the tool output.
+fn deactivate_skill_tool(
+    name: &str,
+    skills: &[Skill],
+    active_skills: &mut Vec<String>,
+    tx: &mpsc::UnboundedSender<ChatMessage>,
+) -> String {
+    let resolved = resolve_skill_name(skills, name).unwrap_or_else(|| name.to_string());
+    active_skills.retain(|s| s != &resolved);
+    let _ = tx.send(sys_msg(format!("{}{}", SKILL_DEACTIVATE, resolved)));
+    format!("Skill '{}' is now DEACTIVATED and removed from context.", resolved)
+}
+
 // Background task to talk to DeepSeek
 pub(crate) fn fetch_llm_response(
     history: Vec<ChatMessage>, 
@@ -189,71 +265,19 @@ pub(crate) fn fetch_llm_response(
                                     } else if call.function.name == "run_command" {
                                         if let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.function.arguments) {
                                             if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
-                                                // No-Shell does not offer this tool, but a model working
-                                                // from history recorded before the switch may still call it.
-                                                // Refuse here as well so the guarantee does not depend on the
-                                                // model having noticed the tool list changed.
-                                                let blocked_reason = if shell_policy == ShellPolicy::NoShell {
-                                                    Some(
-                                                        "BLOCKED: No-Shell mode is active. The run_command tool has been \
-                                                         withdrawn, so no command can be run at all. \
-                                                         Use read_file, list_files, search_files, write_file, move_path and create_directory, \
-                                                         or ask the user to turn the shell back on if you genuinely need one."
-                                                            .to_string(),
-                                                    )
-                                                } else {
-                                                    None
-                                                };
-
-                                                if let Some(reason) = blocked_reason {
-                                                    let _ = tx.send(sys_msg(format!("{}{}", BLOCKED, cmd)));
-                                                    tool_output = reason;
-                                                } else if auto_approve_tools.load(std::sync::atomic::Ordering::SeqCst) {
-                                                    let _ = tx.send(sys_msg(format!("{}{}", AUTO_APPROVED, cmd)));
-                                                    tool_output = execute_command(cmd);
-                                                } else {
-                                                    let _ = tx.send(sys_msg(format!("{}{}", PERMISSION_REQUEST, cmd)));
-                                                    tool_output = if let Some(approved) = action_rx.recv().await {
-                                                        if approved {
-                                                            execute_command(cmd)
-                                                        } else {
-                                                            "Command execution denied by user.".to_string()
-                                                        }
-                                                    } else {
-                                                        "Command execution aborted.".to_string()
-                                                    };
-                                                }
+                                                tool_output = run_command_tool(cmd, shell_policy, &auto_approve_tools, &mut action_rx, &tx).await;
                                             }
                                         }
                                     } else if call.function.name == "activate_skill" {
                                         if let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.function.arguments) {
                                             if let Some(name) = args.get("skill_name").and_then(|v| v.as_str()) {
-                                                match resolve_skill_name(&skills, name) {
-                                                    Some(resolved) => {
-                                                        if !active_skills.contains(&resolved) {
-                                                            active_skills.push(resolved.clone());
-                                                        }
-                                                        let _ = tx.send(sys_msg(format!("{}{}", SKILL_ACTIVATE, resolved)));
-                                                        tool_output = format!("Skill '{}' is now ACTIVE and fully loaded in context. Your system prompt has been dynamically updated.", resolved);
-                                                    }
-                                                    None => {
-                                                        tool_output = format!(
-                                                            "ERROR: no skill named '{}' is installed. NOTHING was activated and you do NOT have its instructions. Installed skills: [{}]. Call activate_skill again using an exact name from that list.",
-                                                            name,
-                                                            installed_skill_names(&skills)
-                                                        );
-                                                    }
-                                                }
+                                                tool_output = activate_skill_tool(name, &skills, &mut active_skills, &tx);
                                             }
                                         }
                                     } else if call.function.name == "deactivate_skill" {
                                         if let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.function.arguments) {
                                             if let Some(name) = args.get("skill_name").and_then(|v| v.as_str()) {
-                                                let resolved = resolve_skill_name(&skills, name)
-                                                    .unwrap_or_else(|| name.to_string());
-                                                active_skills.retain(|s| s != &resolved);
-                                                let _ = tx.send(sys_msg(format!("{}{}", SKILL_DEACTIVATE, resolved)));
-                                                tool_output = format!("Skill '{}' is now DEACTIVATED and removed from context.", resolved);
+                                                tool_output = deactivate_skill_tool(name, &skills, &mut active_skills, &tx);
                                             }
                                         }
                                     } else if call.function.name == "dispatch_agents" {
