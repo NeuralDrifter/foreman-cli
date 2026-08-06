@@ -1,6 +1,8 @@
 # Refactor Plan: fugue
 
-Status: complete — decomposition finished, full build+test green, phase 5 verified | Started: 2026-08-04 | Started: 2026-08-04
+Status: complete — decomposition finished (phase 5 verified), followed by a
+clean-code pass over the new modules (structure-only, behavior unchanged).
+| Started: 2026-08-04
 
 ## Context
 
@@ -115,7 +117,7 @@ tui = ratatui + crossterm + syntect + textwrap.
       their owning files (tool_surface+agent_containment -> tools.rs; batch_edit,
       multi_pattern_search, edit_safety, line_range -> file_tools.rs). Removed the
       #[allow(unused_imports)] workaround from main.rs.
-- [ ] final: verify dependency rule, thin main, no utils/, full build+test
+- [x] final: verify dependency rule, thin main, no utils/, full build+test.
 
 ## Final Pass Summary       (Phase 5)
 
@@ -153,3 +155,40 @@ tui = ratatui + crossterm + syntect + textwrap.
   No test logic changed; only the imports each module sees were set explicitly.
 - 2026-08-04: unrelated unstaged deletion of docs/superpowers/specs/...-design.md
   predated the campaign; committed it standalone so moves land on a clean tree.
+
+## Clean-Code Pass        (post-Phase-5 handoff, structure-only)
+
+Per the refactor skill's Phase 5 handoff, ran clean-code (refactor mode) over the
+new modules. Same discipline: one concern per commit, build + 55/55 tests green
+after each, no behavior change.
+
+What moved where (each in its own commit):
+
+- main.rs: dropped stray blank-line block and a leftover separator comment.
+- ui.rs: decomposed the run_app draw closure from ~200 inline lines of mixed
+  abstraction into a thin layout coordinator delegating to focused helpers:
+  build_chat_messages, message_display, push_highlighted_code_line,
+  push_code_fence_line, render_menu_bar, render_input_box, render_dropdown,
+  render_popup, tool_menu_items. Then extracted the popup keyboard handling out
+  of the Event::Key arm into handle_popup_key(app, &key) -> bool, flattening the
+  three-level key->popup->keycode nesting to a guarded call.
+- agent.rs: extracted dispatch_mutating_tool and summarize_mutation (the
+  fs-mutating branch duplicated the name->function dispatch twice and inlined the
+  approval summary), and execute_command (the run_command branch duplicated the
+  powershell invocation across the auto-approve and approval paths).
+- menu.rs: extracted history_dir(), deduplicating the `.fugue/history` path
+  building that appeared in export_history and open_file_selector.
+- file_tools.rs: extracted backup_and_note(), removing the identical
+  backup-succeeded/backup-failed note pattern repeated across write/edit/copy/delete.
+
+Deliberately NOT touched (would risk an untested runtime for little clarity):
+
+- The Event::Key/Event::Mouse input-loop control flow is heavily intertwined with
+  `continue`/`return`; it now reads cleanly and the risky extraction would add
+  indirection for no measurable gain.
+- The tool_dispatch if/else-if chain in fetch_llm_response stays a chain; it is
+  the read_file-run_command-activate_skill-dispatch agent branch with distinct,
+  non-uniform bodies, and is not a clean table/closure candidate.
+- read_file remains inline in the agent loop (noted in the decomposition too).
+
+Result: `cargo build` clean from scratch (no warnings), `cargo test` 55/55 green.
