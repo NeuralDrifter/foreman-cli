@@ -102,14 +102,20 @@ pub(crate) fn execute_menu_action(app: &mut App, menu_idx: usize, item_idx: usiz
     false
 }
 
+/// The `.fugue/history` directory, created if missing. Used for both the file
+/// selector and the default export location.
+fn history_dir() -> std::path::PathBuf {
+    let mut dir = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
+    dir.push(".fugue");
+    dir.push("history");
+    std::fs::create_dir_all(&dir).ok();
+    dir
+}
+
 pub(crate) fn export_history(app: &mut App, path: Option<std::path::PathBuf>) {
     let final_path = path.unwrap_or_else(|| {
-        let mut d = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
-        d.push(".fugue");
-        d.push("history");
-        std::fs::create_dir_all(&d).ok();
         let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-        d.join(format!("chat_{}.json", secs))
+        history_dir().join(format!("chat_{}.json", secs))
     });
     
     if let Ok(json) = serde_json::to_string_pretty(&app.chat_history) {
@@ -144,11 +150,8 @@ pub(crate) fn import_history(app: &mut App, path: Option<std::path::PathBuf>) {
 }
 
 pub(crate) fn open_file_selector(app: &mut App, is_export: bool) {
-    let mut dir = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
-    dir.push(".fugue");
-    dir.push("history");
-    std::fs::create_dir_all(&dir).ok();
-    
+    let dir = history_dir();
+
     let entries = get_dir_entries(&dir, is_export);
     let mut list_state = ListState::default();
     list_state.select(Some(0));
