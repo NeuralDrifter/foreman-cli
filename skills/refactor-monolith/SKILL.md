@@ -77,9 +77,14 @@ Dependency rule: main → ui/net/storage → domain → (nothing)
 ## Decisions & Discoveries
 - <date>: kept X and Y together because they share state Z
 - <date>: found probable bug in retry loop (noted, NOT fixed — behavior preserved)
+
+## Deferred — hand off to the next campaign
+- [ ] <what> — <why it was out of scope here> — <which skill owns it>
 ```
 
 Update it as part of every move's commit. When resuming a session: read the plan file first, verify the last checked move is actually green, then continue.
+
+**Deferred findings are obligations, not remarks.** Everything you notice but correctly decline to fix — logic that is in the wrong module, a function that wants extracting, a region inconsistent with its siblings — goes in the Deferred list with the skill that owns it, and the closing summary repeats that list. A finding recorded only in prose depends on someone rediscovering it. Observed: a region implemented inline where every sibling was a named function was spotted and passed over by two consecutive campaigns, each noting it in prose, and was only fixed when a third campaign happened to re-find it. Two of those three passes would have handed it over in one line.
 
 ---
 
@@ -231,7 +236,7 @@ The checklist is done. Before declaring victory:
 - **The dependency rule holds.** Check every module's imports against the rule. Where the language has tooling to enforce import direction, wire it in so the structure defends itself.
 - **No junk drawer appeared.** If a `utils` module snuck in, distribute its contents to modules named for what the code does.
 - **Full build and test from clean.** One command each, both green, output reported honestly.
-- **Close the plan file:** status → complete, with a short summary of what moved where.
+- **Close the plan file:** status → complete, with a short summary of what moved where, **and the Deferred list reproduced in full** — that list is the next campaign's input, so it belongs where the next reader starts, not buried mid-file.
 
 **Then hand off to clean-code.** This skill organized the code; it did not polish it. Run the `clean-code` skill (refactor mode) over the new modules for naming, function size, and function-level cleanup — as a separate campaign with the same green-between-steps discipline.
 

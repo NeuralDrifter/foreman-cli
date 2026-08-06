@@ -74,9 +74,16 @@ Status: phase 4 of 5 | Started: <date>
 
 ## Decisions & Discoveries
 - <date>: retry variants differ — jobs.* swallows timeouts; canonical = net.* behavior; noted as candidate bug, NOT changed
+
+## Deferred — hand off to the next campaign
+- [ ] <what> — <why it was out of scope here> — <which skill owns it>
 ```
 
 Update it in the same commit as every move. When resuming: read the plan file, verify the last checked move is actually green, continue.
+
+**Deferred findings are obligations, not remarks.** What you notice and correctly decline to fix goes in the Deferred list with the skill that owns it, and the closing summary reproduces that list. A finding recorded only in prose survives only if someone rediscovers it — and the campaign that would have fixed it is usually the very next one.
+
+**Read the previous campaign's Deferred list before designing.** A monolith or clean-code pass that ran before you will have left findings it was right to skip; several are boundary problems, which is your subject. That list is Phase 1 evidence you do not have to re-derive.
 
 ---
 
@@ -140,6 +147,8 @@ adapters/    — storage, network, external services; depends on domain contract
 ui/, api/    — delivery; depends on app
 main         — wiring only
 ```
+
+**Decide the physical layout separately from the logical one.** Modules are the logical unit; directories are how they sit on disk, and the two do not have to match. Grouping into directories earns its keep when **three or more files share one concern and you have started scrolling a file listing to find things** — in practice somewhere past 15–20 files. Below that, a flat directory is easier to navigate than a shallow tree, and inventing `core/` or `lib/` to hold four files is the junk drawer with a nicer name. When you do group, group by domain job (`billing/`, `search/`), never by kind (`models/`, `helpers/`) — see `group-by-feature-not-by-type`. Say in the plan file which layout you chose and why; "stayed flat, 11 files, under the threshold" is a real decision and stops the next campaign re-litigating it.
 
 **Write the dependency rule** — one sentence saying which direction dependencies point (e.g., "delivery → app → domain; adapters implement domain-owned interfaces; nothing depends on main"). Every future move is checked against this sentence. A design containing a cycle is wrong on paper — fix it now, where it costs nothing.
 
@@ -317,6 +326,8 @@ function generate_report(kind, data):
 |-----------|--------|
 | The mess is one or a few giant files | `refactor-monolith` first; this campaign after |
 | Map reveals sprawl too big for one campaign | Scope to the worst cycle cluster or hottest subsystem; agree; bounded beats total |
+| Wondering whether to introduce directories | Group when 3+ files share a concern *and* the listing needs scrolling (~15-20 files); below that stay flat and record the choice |
+| A previous campaign left a Deferred list | Read it before designing — its boundary findings are Phase 1 evidence you don't have to re-derive |
 | A dependency cycle | `break-cycle-by-inversion`; `extract-shared-kernel` when both need the same core |
 | Business rules in handlers/UI/scripts | `relocate-misplaced-logic` |
 | Same concept implemented 3 times | Diff first, then `consolidate-duplicates` |
