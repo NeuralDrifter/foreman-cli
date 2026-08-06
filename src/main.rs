@@ -18,7 +18,9 @@ use syntect::easy::HighlightLines;
 use std::io;
 use std::process::Command;
 use tokio::sync::mpsc;
-use serde::{Deserialize, Serialize};
+
+mod api;
+use api::*;
 
 #[derive(Parser, Debug)]
 #[command(name = "fugue")]
@@ -107,65 +109,6 @@ struct App {
     last_escape_time: Option<std::time::Instant>,
 }
 
-// DeepSeek API Structs (OpenAI compatible)
-#[derive(Serialize)]
-struct ChatRequest {
-    model: String,
-    messages: Vec<ChatMessage>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tools: Option<Vec<Tool>>,
-}
-
-#[derive(Serialize, Clone, Deserialize)]
-struct ChatMessage {
-    role: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    content: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tool_calls: Option<Vec<ToolCall>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tool_call_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    name: Option<String>,
-}
-
-#[derive(Serialize, Clone, Deserialize)]
-struct Tool {
-    #[serde(rename = "type")]
-    tool_type: String,
-    function: FunctionConfig,
-}
-
-#[derive(Serialize, Clone, Deserialize)]
-struct FunctionConfig {
-    name: String,
-    description: String,
-    parameters: serde_json::Value,
-}
-
-#[derive(Serialize, Clone, Deserialize)]
-struct ToolCall {
-    id: String,
-    #[serde(rename = "type")]
-    tool_type: String,
-    function: FunctionCall,
-}
-
-#[derive(Serialize, Clone, Deserialize)]
-struct FunctionCall {
-    name: String,
-    arguments: String,
-}
-
-#[derive(Deserialize)]
-struct ChatResponse {
-    choices: Vec<Choice>,
-}
-
-#[derive(Deserialize)]
-struct Choice {
-    message: ChatMessage,
-}
 
 fn parse_skill(content: &str, file_path: &std::path::Path) -> Skill {
     let mut name = String::from("Unknown Skill");
