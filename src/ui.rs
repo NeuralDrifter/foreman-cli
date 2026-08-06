@@ -386,6 +386,159 @@ fn render_popup(f: &mut Frame<'_>, app: &mut App, size: Rect) {
     }
 }
 
+/// Handle a key while a popup is open, returning true when a popup was open
+/// (so the caller skips the rest of global key handling). Mutates `app.popup`
+/// and the popup's own fields in place.
+fn handle_popup_key(app: &mut App, key: &event::KeyEvent) -> bool {
+    let Some(popup) = &mut app.popup else { return false };
+    match popup {
+        PopupType::SearchPrompt { query } => {
+            match key.code {
+                KeyCode::Char(c) => query.push(c),
+                KeyCode::Backspace => { query.pop(); }
+                KeyCode::Enter => {
+                    if !query.is_empty() {
+                        app.active_search_query = Some(query.clone());
+                        app.current_search_index = 0;
+                    }
+                    app.popup = None;
+                }
+                KeyCode::Esc => app.popup = None,
+                _ => {}
+            }
+        }
+        PopupType::Message(_) => {
+            if key.code == KeyCode::Enter || key.code == KeyCode::Esc {
+                app.popup = None;
+            }
+        }
+        PopupType::ImportWarning { selected } => {
+            match key.code {
+                KeyCode::Left => *selected = selected.saturating_sub(1),
+                KeyCode::Right => *selected = (*selected + 1).min(2),
+                KeyCode::Enter => {
+                    let sel = *selected;
+                    app.popup = None;
+                    if sel == 0 {
+                        open_file_selector(app, false);
+                    } else if sel == 1 {
+                        export_history(app, None);
+                        open_file_selector(app, false);
+                    }
+                }
+                KeyCode::Esc => app.popup = None,
+                _ => {}
+            }
+        }
+        PopupType::FileSelector { is_export, current_dir, entries, list_state } => {
+            match key.code {
+                KeyCode::Up => {
+                    let i = list_state.selected().unwrap_or(0);
+                    list_state.select(Some(i.saturating_sub(1)));
+                }
+                KeyCode::Down => {
+                    let i = list_state.selected().unwrap_or(0);
+                    list_state.select(Some((i + 1).min(entries.len().saturating_sub(1))));
+                }
+                KeyCode::Enter => {
+                    if let Some(i) = list_state.selected() {
+                        if let Some(entry) = entries.get(i).cloned() {
+                            if entry.is_dir {
+                                let new_dir = entry.path;
+                                *current_dir = new_dir.clone();
+                                *entries = get_dir_entries(&new_dir, *is_export);
+                                list_state.select(Some(0));
+                            } else {
+                                let path_to_use = if entry.is_special_save {
+                                    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+                                    current_dir.join(format!("chat_{}.json", secs))
+                                } else {
+                                    entry.path
+                                };
+
+                                let is_exp = *is_export;
+                                app.popup = None;
+                                if is_exp {
+                                    export_history(app, Some(path_to_use));
+                                } else {
+                                    import_history(app, Some(path_to_use));
+                                }
+                            }
+                        }
+                    }
+                }
+                KeyCode::Esc => app.popup = None,
+                _ => {}
+            }
+        }
+        PopupType::SkillViewer { list_state } => {
+            match key.code {
+                KeyCode::Up => {
+                    let i = list_state.selected().unwrap_or(0);
+                    list_state.select(Some(i.saturating_sub(1)));
+                }
+                KeyCode::Down => {
+                    let i = list_state.selected().unwrap_or(0);
+                    list_state.select(Some((i + 1).min(app.skills.len().saturating_sub(1))));
+                }
+                KeyCode::Esc | KeyCode::Enter => app.popup = None,
+                _ => {}
+            }
+        }
+        PopupType::SkillInstallerPrompt { url } => {
+            match key.code {
+                KeyCode::Char(c) => url.push(c),
+                KeyCode::Backspace => { url.pop(); }
+                KeyCode::Esc => app.popup = None,
+                KeyCode::Enter => {
+                    if !url.is_empty() {
+                        let fetch_url = url.clone();
+                        let tx = app.skill_tx.clone();
+                        tokio::spawn(async move {
+                            if let Ok(res) = reqwest::get(&fetch_url).await {
+                                if let Ok(text) = res.text().await {
+                                    let skill = parse_skill(&text, &std::path::PathBuf::new());
+                                    let safe_name = skill.name.replace(" ", "-").to_lowercase();
+                                    let dir = dirs::home_dir().unwrap().join(".fugue").join("skills").join(&safe_name);
+                                    let _ = std::fs::create_dir_all(&dir);
+                                    let path = dir.join("SKILL.md");
+                                    let _ = std::fs::write(&path, &text);
+
+                                    let mut final_skill = skill.clone();
+                                    final_skill.dir_path = dir;
+                                    let _ = tx.send(final_skill);
+                                }
+                            }
+                        });
+                        app.popup = Some(PopupType::Message("Downloading skill...".to_string()));
+                    } else {
+                        app.popup = None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        PopupType::CommandApproval { cmd: _ } => {
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    if let Some(tx) = &app.llm_action_tx {
+                        let _ = tx.send(true);
+                    }
+                    app.popup = None;
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    if let Some(tx) = &app.llm_action_tx {
+                        let _ = tx.send(false);
+                    }
+                    app.popup = None;
+                }
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
 pub(crate) async fn run_app<B: Backend<Error = io::Error>>(terminal: &mut Terminal<B>, app: &mut App) -> io::Result<()> {
     let menu_titles = [" File ", " Edit ", " Providers ", " Tools ", " Search ", " Skills ", " Help "];
     
@@ -459,153 +612,7 @@ pub(crate) async fn run_app<B: Backend<Error = io::Error>>(terminal: &mut Termin
                         return Ok(());
                     }
 
-                    if let Some(popup) = &mut app.popup {
-                        match popup {
-                            PopupType::SearchPrompt { query } => {
-                                match key.code {
-                                    KeyCode::Char(c) => query.push(c),
-                                    KeyCode::Backspace => { query.pop(); }
-                                    KeyCode::Enter => {
-                                        if !query.is_empty() {
-                                            app.active_search_query = Some(query.clone());
-                                            app.current_search_index = 0;
-                                        }
-                                        app.popup = None;
-                                    }
-                                    KeyCode::Esc => app.popup = None,
-                                    _ => {}
-                                }
-                            }
-                            PopupType::Message(_) => {
-                                if key.code == KeyCode::Enter || key.code == KeyCode::Esc {
-                                    app.popup = None;
-                                }
-                            }
-                            PopupType::ImportWarning { selected } => {
-                                match key.code {
-                                    KeyCode::Left => *selected = selected.saturating_sub(1),
-                                    KeyCode::Right => *selected = (*selected + 1).min(2),
-                                    KeyCode::Enter => {
-                                        let sel = *selected;
-                                        app.popup = None;
-                                        if sel == 0 {
-                                            open_file_selector(app, false);
-                                        } else if sel == 1 {
-                                            export_history(app, None);
-                                            open_file_selector(app, false);
-                                        }
-                                    }
-                                    KeyCode::Esc => app.popup = None,
-                                    _ => {}
-                                }
-                            }
-                            PopupType::FileSelector { is_export, current_dir, entries, list_state } => {
-                                match key.code {
-                                    KeyCode::Up => {
-                                        let i = list_state.selected().unwrap_or(0);
-                                        list_state.select(Some(i.saturating_sub(1)));
-                                    }
-                                    KeyCode::Down => {
-                                        let i = list_state.selected().unwrap_or(0);
-                                        list_state.select(Some((i + 1).min(entries.len().saturating_sub(1))));
-                                    }
-                                    KeyCode::Enter => {
-                                        if let Some(i) = list_state.selected() {
-                                            if let Some(entry) = entries.get(i).cloned() {
-                                                if entry.is_dir {
-                                                    let new_dir = entry.path;
-                                                    *current_dir = new_dir.clone();
-                                                    *entries = get_dir_entries(&new_dir, *is_export);
-                                                    list_state.select(Some(0));
-                                                } else {
-                                                    let path_to_use = if entry.is_special_save {
-                                                        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-                                                        current_dir.join(format!("chat_{}.json", secs))
-                                                    } else {
-                                                        entry.path
-                                                    };
-                                                    
-                                                    let is_exp = *is_export;
-                                                    app.popup = None; // Close popup first
-                                                    
-                                                    if is_exp {
-                                                        export_history(app, Some(path_to_use));
-                                                    } else {
-                                                        import_history(app, Some(path_to_use));
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    KeyCode::Esc => app.popup = None,
-                                    _ => {}
-                                }
-                            }
-                            PopupType::SkillViewer { list_state } => {
-                                match key.code {
-                                    KeyCode::Up => {
-                                        let i = list_state.selected().unwrap_or(0);
-                                        list_state.select(Some(i.saturating_sub(1)));
-                                    }
-                                    KeyCode::Down => {
-                                        let i = list_state.selected().unwrap_or(0);
-                                        list_state.select(Some((i + 1).min(app.skills.len().saturating_sub(1))));
-                                    }
-                                    KeyCode::Esc | KeyCode::Enter => app.popup = None,
-                                    _ => {}
-                                }
-                            }
-                            PopupType::SkillInstallerPrompt { url } => {
-                                match key.code {
-                                    KeyCode::Char(c) => url.push(c),
-                                    KeyCode::Backspace => { url.pop(); }
-                                    KeyCode::Esc => app.popup = None,
-                                    KeyCode::Enter => {
-                                        if !url.is_empty() {
-                                            let fetch_url = url.clone();
-                                            let tx = app.skill_tx.clone();
-                                            tokio::spawn(async move {
-                                                if let Ok(res) = reqwest::get(&fetch_url).await {
-                                                    if let Ok(text) = res.text().await {
-                                                        let skill = parse_skill(&text, &std::path::PathBuf::new());
-                                                        let safe_name = skill.name.replace(" ", "-").to_lowercase();
-                                                        let dir = dirs::home_dir().unwrap().join(".fugue").join("skills").join(&safe_name);
-                                                        let _ = std::fs::create_dir_all(&dir);
-                                                        let path = dir.join("SKILL.md");
-                                                        let _ = std::fs::write(&path, &text);
-                                                        
-                                                        let mut final_skill = skill.clone();
-                                                        final_skill.dir_path = dir;
-                                                        let _ = tx.send(final_skill);
-                                                    }
-                                                }
-                                            });
-                                            app.popup = Some(PopupType::Message("Downloading skill...".to_string()));
-                                        } else {
-                                            app.popup = None;
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            PopupType::CommandApproval { cmd: _ } => {
-                                match key.code {
-                                    KeyCode::Char('y') | KeyCode::Char('Y') => {
-                                        if let Some(tx) = &app.llm_action_tx {
-                                            let _ = tx.send(true);
-                                        }
-                                        app.popup = None;
-                                    }
-                                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                                        if let Some(tx) = &app.llm_action_tx {
-                                            let _ = tx.send(false);
-                                        }
-                                        app.popup = None;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
+                    if handle_popup_key(app, &key) {
                         continue; // Skip all other key handling if popup is open
                     }
 
