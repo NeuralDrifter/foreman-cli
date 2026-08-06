@@ -1230,7 +1230,8 @@ fn tool_copy_lines(args: &serde_json::Value, tracker: &std::sync::Arc<std::sync:
         None => FileLines { lines: Vec::new(), crlf: src.crlf, trailing_newline: true },
     };
 
-    let insert_at = match args.get("dest_line").and_then(|v| v.as_u64()) {
+    let explicit_dest_line = args.get("dest_line").and_then(|v| v.as_u64());
+    let mut insert_at = match explicit_dest_line {
         Some(n) => {
             let n = n as usize;
             if n < 1 || n > out_file.lines.len() + 1 {
@@ -1245,6 +1246,17 @@ fn tool_copy_lines(args: &serde_json::Value, tracker: &std::sync::Arc<std::sync:
         None => out_file.lines.len(),
     };
 
+    // Appending would otherwise glue the block to whatever the file ended with,
+    // leaving a seam the caller has to notice and repair after every single
+    // move. An explicit dest_line is an exact instruction, so it is never
+    // padded — that would shift the position the caller chose.
+    let separated = explicit_dest_line.is_none()
+        && out_file.lines.last().is_some_and(|l| !l.trim().is_empty());
+    if separated {
+        out_file.lines.push(String::new());
+        insert_at += 1;
+    }
+
     let block = src.lines[start - 1..end].to_vec();
     let copied = block.len();
     out_file.lines.splice(insert_at..insert_at, block);
@@ -1257,7 +1269,7 @@ fn tool_copy_lines(args: &serde_json::Value, tracker: &std::sync::Arc<std::sync:
             }
             format!(
                 "Copied lines {}-{} of {} ({} lines) into {} at line {} ({} lines there now). \
-                 The source is unchanged — after verifying the copy, remove the block there with delete_lines.{}{}",
+                 The source is unchanged — after verifying the copy, remove the block there with delete_lines.{}{}{}",
                 start,
                 end,
                 source,
@@ -1265,6 +1277,7 @@ fn tool_copy_lines(args: &serde_json::Value, tracker: &std::sync::Arc<std::sync:
                 dest,
                 insert_at + 1,
                 out_file.lines.len(),
+                if separated { " A blank line was added to separate it from the preceding content." } else { "" },
                 note,
                 dest_existing.as_deref().map(normalisation_note).unwrap_or("")
             )
@@ -2460,6 +2473,71 @@ mod line_range_tests {
         let out = tool_delete_lines(&serde_json::json!({"path": p, "start_line": 2, "end_line": 2}), &t);
         assert!(!out.contains(NORMALISE_NOTE), "no note when there is nothing to disclose: {out}");
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "a\r\nc\r\n");
+    }
+
+    /// Appending a block to a non-empty file separates it with one blank line.
+    /// Without this the block is glued to the previous line, and a whole
+    /// campaign's worth of appends each needed a follow-up edit to repair the
+    /// seam — six for six, every one of them noticed and fixed by hand.
+    #[test]
+    fn an_appended_block_is_separated_from_what_it_follows() {
+        let dir = temp("fugue_lines_seam_test");
+        let t = arc_tracker();
+        let src = write_and_read(&dir, "src.rs", "fn moved() {}\n", &t);
+        let dest = write_and_read(&dir, "dest.rs", "fn existing() {}\n", &t);
+
+        let out = tool_copy_lines(
+            &serde_json::json!({"source": src, "start_line": 1, "end_line": 1, "dest": dest}),
+            &t,
+        );
+        assert!(out.starts_with("Copied"), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(&dest).unwrap(),
+            "fn existing() {}\n\nfn moved() {}\n",
+            "one blank line between the old tail and the new block"
+        );
+        assert!(out.contains("blank line"), "the added separator must be stated: {out}");
+    }
+
+    /// ...but not a second one when the file already ends blank, and not at the
+    /// top of a file that had no content to separate from.
+    #[test]
+    fn no_separator_is_added_where_there_is_nothing_to_separate() {
+        let dir = temp("fugue_lines_noseam_test");
+        let t = arc_tracker();
+        let src = write_and_read(&dir, "src.rs", "moved\n", &t);
+
+        let fresh = dir.join("fresh.rs").to_string_lossy().to_string();
+        tool_copy_lines(
+            &serde_json::json!({"source": src, "start_line": 1, "end_line": 1, "dest": fresh}),
+            &t,
+        );
+        assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "moved\n", "no leading blank in a new file");
+
+        let padded = write_and_read(&dir, "padded.rs", "existing\n\n", &t);
+        let out = tool_copy_lines(
+            &serde_json::json!({"source": src, "start_line": 1, "end_line": 1, "dest": padded}),
+            &t,
+        );
+        assert_eq!(std::fs::read_to_string(&padded).unwrap(), "existing\n\nmoved\n", "no double blank");
+        assert!(!out.contains("blank line"), "nothing was added, so say nothing: {out}");
+    }
+
+    /// An explicit dest_line is an exact instruction; inserting a separator
+    /// there would shift the very position the caller chose.
+    #[test]
+    fn an_explicit_destination_line_is_placed_exactly() {
+        let dir = temp("fugue_lines_exact_test");
+        let t = arc_tracker();
+        let src = write_and_read(&dir, "src.rs", "inserted\n", &t);
+        let dest = write_and_read(&dir, "dest.rs", "one\ntwo\n", &t);
+
+        let out = tool_copy_lines(
+            &serde_json::json!({"source": src, "start_line": 1, "end_line": 1, "dest": dest, "dest_line": 2}),
+            &t,
+        );
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "one\ninserted\ntwo\n");
+        assert!(!out.contains("blank line"), "exact placement is not padded: {out}");
     }
 
     /// The whole point: both tools are plain std::fs work, so No-Shell
