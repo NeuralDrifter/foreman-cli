@@ -1,6 +1,6 @@
 # Refactor Plan: fugue
 
-Status: phase 4 of 5 (extract) — api.rs, skills.rs, policy.rs, file_tools.rs done | Started: 2026-08-04
+Status: phase 4 of 5 (extract) — api.rs, skills.rs, policy.rs, file_tools.rs, tools.rs done | Started: 2026-08-04
 
 ## Context
 
@@ -106,7 +106,7 @@ tui = ratatui + crossterm + syntect + textwrap.
 - [x] extract-leaf-module: skills + prompt gen (lines 170-293 + Skill type) -> src/skills.rs
 - [x] extract-leaf-module: policy + cost limits (lines 295-405) -> src/policy.rs
 - [x] extract-leaf-module: file tools + edit-safety protocol (lines 407-1359) -> src/file_tools.rs
-- [ ] extract-pure-module: get_tools schema surface (lines 1360-1635) -> src/tools.rs
+- [x] extract-pure-module: get_tools schema surface (lines 1360-1635) -> src/tools.rs
 - [ ] extract-agent-loop: fetch_llm_response + DoneOnDrop (lines 2555-3051) -> src/agent.rs
 - [ ] extract-data-types: App/PopupType/FileEntry -> src/state.rs
 - [ ] extract-menu: menu actions + history io (lines 3835-4033) -> src/menu.rs
