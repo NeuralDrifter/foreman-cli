@@ -9,14 +9,13 @@ use ratatui::{
     backend::Backend,
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
-    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
+    widgets::{Block, Borders, Clear, List, ListItem, Paragraph},
     text::{Line, Span},
     Terminal,
 };
 use std::io;
 use syntect::easy::HighlightLines;
-use syntect::highlighting::{ThemeSet, Style as SynStyle};
-use syntect::parsing::SyntaxSet;
+use syntect::highlighting::Style as SynStyle;
 use tokio::sync::mpsc;
 
 pub(crate) async fn run_app<B: Backend<Error = io::Error>>(terminal: &mut Terminal<B>, app: &mut App) -> io::Result<()> {

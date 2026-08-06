@@ -1,6 +1,6 @@
 # Refactor Plan: fugue
 
-Status: phase 4 of 5 (extract) — api, skills, policy, file_tools, tools, agent, state, menu, ui done | Started: 2026-08-04
+Status: phase 4 complete — all modules extracted, tests relocated to owning modules; phase 5 final pass | Started: 2026-08-04 | Started: 2026-08-04
 
 ## Context
 
@@ -110,7 +110,11 @@ tui = ratatui + crossterm + syntect + textwrap.
 - [x] extract-agent-loop: fetch_llm_response + DoneOnDrop + fetch_deepseek_key -> src/agent.rs
 - [x] extract-data-types: App/PopupType/FileEntry (lines ~31-120) -> src/state.rs
 - [x] extract-menu: menu actions + history io (lines 3835-4033) -> src/menu.rs
-- [x] thin-entry-point(part 1): run_app + centered_rect -> src/ui.rs (main.rs now holds only imports, Args, tests, main)
+- [x] thin-entry-point: main.rs holds only imports, Args, main; run_app/ui in src/ui.rs
+- [x] relocate-tests-into-modules: six #[cfg(test)] modules moved out of main.rs into
+      their owning files (tool_surface+agent_containment -> tools.rs; batch_edit,
+      multi_pattern_search, edit_safety, line_range -> file_tools.rs). Removed the
+      #[allow(unused_imports)] workaround from main.rs.
 - [ ] final: verify dependency rule, thin main, no utils/, full build+test
 
 ## Decisions & Discoveries
@@ -134,5 +138,9 @@ tui = ratatui + crossterm + syntect + textwrap.
 - 2026-08-04: file_tools.rs exposes `tracker_key` as pub(crate) because the
   in-main.rs tests (self_copy alias spelling) reach it directly; otherwise it
   would be private.
+- 2026-08-04: the six #[cfg(test)] modules were relocated into their owning
+  modules so each module owns its tests and main.rs no longer forwards them via
+  `use super::*`. This removed the temp #[allow(unused_imports)] on `use tools::*`.
+  No test logic changed; only the imports each module sees were set explicitly.
 - 2026-08-04: unrelated unstaged deletion of docs/superpowers/specs/...-design.md
   predated the campaign; committed it standalone so moves land on a clean tree.
