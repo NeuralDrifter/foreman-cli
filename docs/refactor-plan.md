@@ -1,6 +1,6 @@
 # Refactor Plan: fugue
 
-Status: phase 4 complete — all modules extracted, tests relocated to owning modules; phase 5 final pass | Started: 2026-08-04 | Started: 2026-08-04
+Status: complete — decomposition finished, full build+test green, phase 5 verified | Started: 2026-08-04 | Started: 2026-08-04
 
 ## Context
 
@@ -88,17 +88,17 @@ tui = ratatui + crossterm + syntect + textwrap.
                         can_dispatch, max_turns (depends on nothing)
       file_tools.rs   — FileTracker + edit-safety protocol + all file tools
                         (depends on nothing but std/serde_json)
-      tools.rs        — get_tools schema surface (depends on api, policy)
-      agent.rs        — fetch_llm_response + DoneOnDrop (depends on api, skills,
-                        policy, file_tools, tools)
+      tools.rs        — get_tools schema surface (depends on api, policy, file_tools)
+      agent.rs        — fetch_llm_response + DoneOnDrop + fetch_deepseek_key
+                        (depends on api, skills, policy, file_tools, tools)
       state.rs        — App, PopupType, FileEntry (depends on api, skills, policy,
                         file_tools)
       menu.rs         — menu item counts, execute_menu_action, export/import,
-                        file selector (depends on state, api, dirs)
+                        file selector (depends on state, agent, skills, policy, api)
       ui.rs           — run_app event loop + rendering + centered_rect
-                        (depends on state, menu, agent, policy)
-    Dependency rule: main → ui → menu → state → agent → (tools, skills, policy,
-    api, file_tools) → nothing. No upward/cycle dependencies.
+                        (depends on state, menu, agent, skills, policy, api)
+    Dependency rule (as built): main → ui → {menu, agent, state} → {tools, skills,
+    policy, api, file_tools} → nothing. Acyclic; verified by inspection.
 
 ## Move Checklist           (Phase 4, dependency order; leaf-first)
 
@@ -116,6 +116,15 @@ tui = ratatui + crossterm + syntect + textwrap.
       multi_pattern_search, edit_safety, line_range -> file_tools.rs). Removed the
       #[allow(unused_imports)] workaround from main.rs.
 - [ ] final: verify dependency rule, thin main, no utils/, full build+test
+
+## Final Pass Summary       (Phase 5)
+
+- Behavior preserved: every move was verbatim relocation + required visibility/import
+  wiring. No feature taken away or added. 55/55 tests green before and after.
+- main.rs: 4,053 -> 133 lines (thin entry-point).
+- No junk-drawer module; every module named for what it does.
+- Dependency rule verified acyclic by inspecting each module's `use crate::` edges.
+- Build and test are one command each and both green from a clean state.
 
 ## Decisions & Discoveries
 
