@@ -1,6 +1,6 @@
 # Refactor Plan: fugue
 
-Status: phase 4 of 5 (extract) — api, skills, policy, file_tools, tools, agent, state, menu done | Started: 2026-08-04
+Status: phase 4 of 5 (extract) — api, skills, policy, file_tools, tools, agent, state, menu, ui done | Started: 2026-08-04
 
 ## Context
 
@@ -110,7 +110,7 @@ tui = ratatui + crossterm + syntect + textwrap.
 - [x] extract-agent-loop: fetch_llm_response + DoneOnDrop + fetch_deepseek_key -> src/agent.rs
 - [x] extract-data-types: App/PopupType/FileEntry (lines ~31-120) -> src/state.rs
 - [x] extract-menu: menu actions + history io (lines 3835-4033) -> src/menu.rs
-- [ ] thin-entry-point: run_app -> src/ui.rs; main.rs keeps wiring only
+- [x] thin-entry-point(part 1): run_app + centered_rect -> src/ui.rs (main.rs now holds only imports, Args, tests, main)
 - [ ] final: verify dependency rule, thin main, no utils/, full build+test
 
 ## Decisions & Discoveries
