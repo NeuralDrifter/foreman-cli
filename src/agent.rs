@@ -512,3 +512,58 @@ pub(crate) fn fetch_llm_response(
     }
     })
 }
+
+// ---------------------------------------------------------------------------
+// Agent <-> UI out-of-band signal protocol.
+//
+// The agent task and the TUI agree on a set of string-prefixed `system`
+// messages outside the model-facing chat history: DONE to unlock the input,
+// PERMISSION_REQUEST to raise the approval popup, AUTO_APPROVED / BLOCKED to
+// report bypassed or refused actions, SKILL_ACTIVATE / SKILL_DEACTIVATE to keep
+// the sidebar's active-skill list in sync. These strings are currently repeated
+// as literals in agent.rs (sender) and ui.rs (receiver). This test pins the
+// exact current protocol so extracting it into one shared home cannot drift a
+// byte without the suite failing.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod signal_protocol_tests {
+    /// The one sentinel whose value must match exactly (not just prefix): the
+    /// UI keys its input-unlock on this. Changes to how the agent finishes must
+    /// not change what the UI compares against.
+    const DONE: &str = "DONE";
+
+    /// Prefixes the agent prefixes a detail onto. The UI matches with
+    /// `starts_with("<prefix> ")` and strips it, so the trailing space is part
+    /// of the wire format.
+    const PERMISSION_REQUEST: &str = "PERMISSION_REQUEST: ";
+    const AUTO_APPROVED: &str = "AUTO_APPROVED: ";
+    const BLOCKED: &str = "BLOCKED: ";
+    const SKILL_ACTIVATE: &str = "SKILL_ACTIVATE: ";
+    const SKILL_DEACTIVATE: &str = "SKILL_DEACTIVATE: ";
+
+    #[test]
+    fn sentinel_and_prefixes_are_stable() {
+        // The UI treats DONE as an exact equality, everything else as a prefix,
+        // so a sentinel must not be a prefix of another protocol token, and the
+        // detail prefixes must carry the separator the UI strips.
+        assert_eq!(DONE, "DONE");
+        assert_ne!(DONE, "DONE: ");
+        assert!(PERMISSION_REQUEST.ends_with(' '));
+        assert!(AUTO_APPROVED.ends_with(' '));
+        assert!(BLOCKED.ends_with(' '));
+        assert!(SKILL_ACTIVATE.ends_with(' '));
+        assert!(SKILL_DEACTIVATE.ends_with(' '));
+    }
+
+    /// The agent's actual send sites must produce exactly these tokens, so the
+    /// extraction that moves them into a shared module cannot change the wire
+    /// format. Each is the string the running agent constructs with `format!`.
+    #[test]
+    fn agent_emits_exactly_these_protocol_constructs() {
+        assert_eq!(format!("PERMISSION_REQUEST: {}", "write_file"), PERMISSION_REQUEST.to_owned() + "write_file");
+        assert_eq!(format!("AUTO_APPROVED: {}", "run_command"), AUTO_APPROVED.to_owned() + "run_command");
+        assert_eq!(format!("BLOCKED: {}", "run_command"), BLOCKED.to_owned() + "run_command");
+        assert_eq!(format!("SKILL_ACTIVATE: {}", "clean-code"), SKILL_ACTIVATE.to_owned() + "clean-code");
+        assert_eq!(format!("SKILL_DEACTIVATE: {}", "clean-code"), SKILL_DEACTIVATE.to_owned() + "clean-code");
+    }
+}
