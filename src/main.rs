@@ -47,14 +47,6 @@ struct Args {
     task: Option<String>,
 }
 
-
-// ---------------------------------------------------------------------------
-
-
-
-
-
-
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
@@ -129,5 +121,3 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     Ok(())
 }
-
-
