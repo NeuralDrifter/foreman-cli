@@ -401,6 +401,15 @@ fn backup_file(path: &str, content: &str) -> Option<std::path::PathBuf> {
     Some(dest)
 }
 
+/// Back up `path`'s current content and return the note describing the result:
+/// where the backup went, or a warning when none could be written.
+fn backup_and_note(path: &str, content: &str) -> String {
+    match backup_file(path, content) {
+        Some(dest) => format!(" Previous content backed up to {}.", dest.display()),
+        None => " WARNING: could not write a backup of the previous content.".to_string(),
+    }
+}
+
 pub(crate) fn tool_write_file(args: &serde_json::Value, tracker: &std::sync::Arc<std::sync::Mutex<FileTracker>>) -> String {
     let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
         return "Error: 'path' is required".to_string();
@@ -425,10 +434,7 @@ pub(crate) fn tool_write_file(args: &serde_json::Value, tracker: &std::sync::Arc
                 path, reason
             );
         }
-        match backup_file(path, old) {
-            Some(p) => note = format!(" Previous content backed up to {}.", p.display()),
-            None => note = " WARNING: could not write a backup of the previous content.".to_string(),
-        }
+        note = backup_and_note(path, old);
     }
 
     match std::fs::write(path, content) {
@@ -661,10 +667,7 @@ pub(crate) fn tool_edit_file(args: &serde_json::Value, tracker: &std::sync::Arc<
         Ok(u) => u,
         Err(e) => return format!("REFUSED in '{}': {} No part of the batch was applied.", path, e),
     };
-    let note = match backup_file(path, &current) {
-        Some(p) => format!(" Previous content backed up to {}.", p.display()),
-        None => " WARNING: could not write a backup of the previous content.".to_string(),
-    };
+    let note = backup_and_note(path, &current);
 
     match std::fs::write(path, &updated) {
         Ok(()) => {
@@ -813,10 +816,7 @@ pub(crate) fn tool_copy_lines(args: &serde_json::Value, tracker: &std::sync::Arc
                     return e;
                 }
             }
-            match backup_file(dest, old) {
-                Some(p) => note = format!(" Previous content backed up to {}.", p.display()),
-                None => note = " WARNING: could not write a backup of the previous content.".to_string(),
-            }
+            note = backup_and_note(dest, old);
             split_file_lines(old)
         }
         // A new destination inherits the source's conventions.
@@ -885,10 +885,7 @@ pub(crate) fn tool_delete_lines(args: &serde_json::Value, tracker: &std::sync::A
             return e;
         }
     }
-    let note = match backup_file(path, &content) {
-        Some(p) => format!(" Previous content backed up to {}.", p.display()),
-        None => " WARNING: could not write a backup of the previous content.".to_string(),
-    };
+    let note = backup_and_note(path, &content);
     f.lines.drain(start - 1..end);
     let new_content = join_file_lines(&f);
     match std::fs::write(path, &new_content) {
