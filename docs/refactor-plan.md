@@ -1,6 +1,6 @@
 # Refactor Plan: fugue
 
-Status: phase 4 of 5 (extract) — api.rs, skills.rs done | Started: 2026-08-04
+Status: phase 4 of 5 (extract) — api.rs, skills.rs, policy.rs, file_tools.rs done | Started: 2026-08-04
 
 ## Context
 
@@ -105,7 +105,7 @@ tui = ratatui + crossterm + syntect + textwrap.
 - [x] extract-leaf-module: api wire types (lines 110-168 + supporting) -> src/api.rs
 - [x] extract-leaf-module: skills + prompt gen (lines 170-293 + Skill type) -> src/skills.rs
 - [x] extract-leaf-module: policy + cost limits (lines 295-405) -> src/policy.rs
-- [ ] extract-leaf-module: file tools + edit-safety protocol (lines 407-1359) -> src/file_tools.rs
+- [x] extract-leaf-module: file tools + edit-safety protocol (lines 407-1359) -> src/file_tools.rs
 - [ ] extract-pure-module: get_tools schema surface (lines 1360-1635) -> src/tools.rs
 - [ ] extract-agent-loop: fetch_llm_response + DoneOnDrop (lines 2555-3051) -> src/agent.rs
 - [ ] extract-data-types: App/PopupType/FileEntry -> src/state.rs
@@ -126,5 +126,8 @@ tui = ratatui + crossterm + syntect + textwrap.
 - 2026-08-04: The `App` struct owns `FileTracker`, `ShellPolicy`, `skills`, and
   the api key; `fetch_llm_response` takes these as parameters. Extraction of the
   agent loop and the TUI must keep handing them in, not hoist them up.
-- Pending: unrelated unstaged deletion of docs/superpowers/specs/...-design.md
-  predates the campaign; committed it standalone so moves land on a clean tree.
+- 2026-08-04: file_tools.rs exposes `tracker_key` as pub(crate) because the
+  in-main.rs tests (self_copy alias spelling) reach it directly; otherwise it
+  would be private.
+- 2026-08-04: unrelated unstaged deletion of docs/superpowers/specs/...-design.md
+  predated the campaign; committed it standalone so moves land on a clean tree.
