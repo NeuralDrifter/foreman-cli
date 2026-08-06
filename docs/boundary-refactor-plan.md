@@ -1,0 +1,114 @@
+# Boundary Refactor Plan: fugue
+
+Status: phase 2 of 5 | Started: 2026-08-05
+
+Context: the monolith decomposition (see `refactor-plan.md`, marked complete) and
+a clean-code pass are done. This campaign is the `refactor-legacy` pass: repair
+the *boundaries* between the now-separated modules. Behavior must never change.
+One boundary fix per commit, green between commits.
+
+## Map                       (Phase 1)
+
+Source: 10 lib files (`api, skills, policy, file_tools, tools, state, menu,
+agent, ui, main`). Built from the current `use crate::` edges.
+
+### Dependency picture (main-code edges)
+```
+main → ui → menu → agent → tools?? → skills → api
+  │     │     └─────────→ state → policy? → file_tools
+  │     └───────────────→ agent, skills, policy, api
+  └─────→ (upstream) skills, policy, file_tools, api
+tools → api, policy, file_tools
+menu → state, agent, skills, policy, api
+state → api, skills, policy, file_tools
+agent → tools, skills, policy, file_tools, api
+(api, policy: leaves)
+```
+Acyclic (verified by inspection of every `use crate::`).
+
+### The four diseases
+
+- MISPLACED: `read_file` is the only file tool whose implementation is NOT a
+  `tool_*` function in `file_tools.rs`. Its full body (line-range slicing, the
+  "counts as read only if not truncated" rule, the `note_read` call) is inlined in
+  the agent loop (`agent.rs` lines 208-247). Every other file tool lives in
+  `file_tools.rs`. The file-tools boundary is inconsistent and the agent owns a
+  slice of the edit-safety protocol.
+
+- MISPLACED / MONOLITHIC HOTSPOT: the tool-dispatch if/else-if chain in
+  `fetch_llm_response` (agent.rs lines 204-489, ~285 lines) fuses five unrelated
+  responsibilities that only share "parse args -> truncate -> wrap in ChatMessage":
+  1. file tools      (read_file inline + mutating dispatch)
+  2. list/search     (non-mutating file tools)
+  3. command exec    (run_command + approval dance)
+  4. skill lifecycle (activate/deactivate)
+  5. agent dispatch  (fan-out + timeout)
+  The bodies are distinct and non-uniform, so the fix is to extract the two file
+  tool bodies out of the chain (so file_tools owns all of them) and to extract
+  each remaining tool body into a named helper — NOT to rewrite the bodies.
+
+- DUPLICATE: the mutating-tool set `write_file|edit_file|copy_lines|delete_lines|
+  move_path|create_directory` is listed twice — once as `tool_mutates_filesystem`
+  in `file_tools.rs` (the owner), and again as the match arms of
+  `summarize_mutation` in `agent.rs`. Two lists of the same tool set that must stay
+  in sync by hand.
+
+- INCONSISTENT VOCABULARY / ORPHANED PROTOCOL: the agent<=>UI out-of-band signal
+  protocol is hardcoded string literals duplicated across `agent.rs` (sender) and
+  `ui.rs` (receiver): `"DONE"`, `"PERMISSION_REQUEST: "`, `"AUTO_APPROVED: "`,
+  `"BLOCKED: "`, `"SKILL_ACTIVATE: "`, `"SKILL_DEACTIVATE: "`. If a prefix changes
+  in one module the other silently stops matching. These are a shared kernel with
+  no single owner.
+
+### Hotspots
+- agent.rs (514 lines, tool-dispatch chain + read_file inline) — highest churn x
+  size in history; carries the worst boundary.
+- file_tools.rs (1524 lines) — large but leaf-ish; owns the edit-safety protocol.
+
+## Safety Net                (Phase 2)
+
+- Build: `cargo build --message-format=short`   Test: `cargo test`
+- Baseline measured 2026-08-05: clean build, 55/55 tests pass, 0 fail.
+- Seams to backfill before cutting:
+  - The agent<=>UI signal protocol has no test pinning the prefixes. Will add a
+    characterization test that asserts agent-facing prefixes and the receiver's
+    matching, so the extract-shared-kernel move is covered.
+  - read_file: existing edit_safety_tests cover the FileTracker side; the inline
+    body's line-slice/not-truncated-counts-as-read rule will be pinned by the
+    extraction tests that already live in file_tools (run through the tools).
+- No external wire contract changes (internal module code only).
+
+## Target Architecture       (Phase 3)
+
+- Shape (same as decomposition, plus explicit ownership fixes):
+  - `file_tools` owns EVERY file tool, including `read_file`. The agent loop calls
+    it like the others; nothing about file reading lives in agent.rs.
+  - The agent loop owns orchestration only: build request -> get tool_calls ->
+    route each tool to its owning module -> wrap output -> truncate -> send.
+  - The mutating-tool set is declared once, in file_tools (already true); agent's
+    `summarize_mutation` derives from it instead of re-listing the names.
+  - The out-of-band signal protocol gets a single owner: an extracted set of
+    constants (and possibly small construct/match helpers) shared by agent and ui.
+- Dependency rule: unchanged and still acyclic. `agent` may import from
+  `file_tools` and own a tiny `protocol`/`signals` module that both agent and ui
+  import; nothing new depends on agent.
+- Disposition table:
+  | Current                      | Destination |
+  |------------------------------|-------------|
+  | agent.rs inline read_file    | `file_tools::tool_read_file` |
+  | tool-dispatch chain bodies   | named helpers in agent.rs (orchestration stays) |
+  | summarize_mutation match arms | derive from file_tools mutating-set |
+  | "DONE"/"PERMISSION_REQUEST"..." | shared signal constants, one module |
+- Move checklist (risk order):
+  1. intro-protocol-seam: add a behavior-pinning test for the signal protocol.
+  2. extract-read-file-tool: inline read_file -> file_tools::tool_read_file,
+     agent calls it. (deletes nothing; file_tools gains a function)
+  3. extract-shared-kernel: the signal-prefix constants into one module.
+  4. dedup-mutating-set: summarize_mutation derives from the file_tools list.
+  5. tidy-dispatch-chain: extract remaining per-tool bodies to named helpers.
+  6. consolidate: verify dependency rule, run build+test from clean, close plan.
+
+## Decisions & Discoveries
+- 2026-08-05: This is a boundary campaign (refactor-legacy), not another clean-code
+  pass. The clean-code pass already flattened the visual noise; here we fix *where
+  logic lives* and *who may depend on what*.
