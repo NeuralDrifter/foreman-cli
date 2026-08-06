@@ -999,6 +999,77 @@ pub(crate) fn tool_mutates_filesystem(name: &str) -> bool {
     )
 }
 
+/// Run the std::fs tool the model asked for, delegating by tool name. Shared by
+/// the auto-approve and human-approval paths so the name->function map lives in
+/// exactly one place — here, with the tools it dispatches.
+pub(crate) fn tool_dispatch_mutating(
+    name: &str,
+    args: &serde_json::Value,
+    tracker: &std::sync::Arc<std::sync::Mutex<FileTracker>>,
+) -> String {
+    match name {
+        "write_file" => tool_write_file(args, tracker),
+        "edit_file" => tool_edit_file(args, tracker),
+        "copy_lines" => tool_copy_lines(args, tracker),
+        "delete_lines" => tool_delete_lines(args, tracker),
+        "move_path" => tool_move_path(args),
+        _ => tool_create_directory(args),
+    }
+}
+
+/// A one-line description of what a mutating tool call would change, for the
+/// approval prompt. A batch is summarised by its edit count, because the user
+/// approves every change in it and the count is the point.
+pub(crate) fn tool_summarize_mutation(name: &str, args: &serde_json::Value) -> String {
+    match name {
+        "write_file" => format!(
+            "write_file: {} ({} bytes, WHOLE FILE)",
+            args.get("path").and_then(|v| v.as_str()).unwrap_or("?"),
+            args.get("content").and_then(|v| v.as_str()).map(|c| c.len()).unwrap_or(0)
+        ),
+        "edit_file" => {
+            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("?");
+            match parse_edits(args) {
+                Ok(edits) if edits.len() == 1 => format!(
+                    "edit_file: {} (replace {} bytes with {} bytes)",
+                    path, edits[0].0.len(), edits[0].1.len()
+                ),
+                Ok(edits) => {
+                    let old: usize = edits.iter().map(|(o, _)| o.len()).sum();
+                    let new: usize = edits.iter().map(|(_, n)| n.len()).sum();
+                    format!(
+                        "edit_file: {} ({} edits, replace {} bytes with {} bytes)",
+                        path, edits.len(), old, new
+                    )
+                }
+                Err(e) => format!("edit_file: {} (malformed: {})", path, e),
+            }
+        }
+        "copy_lines" => format!(
+            "copy_lines: {} lines {}-{} -> {}",
+            args.get("source").and_then(|v| v.as_str()).unwrap_or("?"),
+            args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(0),
+            args.get("end_line").and_then(|v| v.as_u64()).unwrap_or(0),
+            args.get("dest").and_then(|v| v.as_str()).unwrap_or("?")
+        ),
+        "delete_lines" => format!(
+            "delete_lines: {} lines {}-{}",
+            args.get("path").and_then(|v| v.as_str()).unwrap_or("?"),
+            args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(0),
+            args.get("end_line").and_then(|v| v.as_u64()).unwrap_or(0)
+        ),
+        "move_path" => format!(
+            "move_path: {} -> {}",
+            args.get("from").and_then(|v| v.as_str()).unwrap_or("?"),
+            args.get("to").and_then(|v| v.as_str()).unwrap_or("?")
+        ),
+        _ => format!(
+            "create_directory: {}",
+            args.get("path").and_then(|v| v.as_str()).unwrap_or("?")
+        ),
+    }
+}
+
 #[cfg(test)]
 mod line_range_tests {
     use super::*;

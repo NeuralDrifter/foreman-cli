@@ -104,7 +104,7 @@ Acyclic (verified by inspection of every `use crate::`).
   2. [x] extract-read-file-tool: inline read_file -> file_tools::tool_read_file,
      agent calls it. + characterization test pinning the slice/read-tracking rule.
   3. [x] extract-shared-kernel: the signal-prefix constants into one module.
-  4. dedup-mutating-set: summarize_mutation derives from the file_tools list.
+  4. [x] dedup-mutating-set: summarize_mutation derives from the file_tools list.
   5. tidy-dispatch-chain: extract remaining per-tool bodies to named helpers.
   6. consolidate: verify dependency rule, run build+test from clean, close plan.
 
@@ -120,3 +120,8 @@ Acyclic (verified by inspection of every `use crate::`).
   `done_chat_message()`/`is_done` helper. Both agent.rs (sender) and ui.rs (receiver)
   import it; the duplicated string literals are gone. `signals` depends only on
   api+skills, so it sits under both agent and ui — no cycle, rule preserved.
+- 2026-08-05: move 4 — `dispatch_mutating_tool` and `summarize_mutation` moved
+  into file_tools.rs as `tool_dispatch_mutating`/`tool_summarize_mutation`. The
+  mutating-tool set (write/edit/copy/delete/move/create) is now enumerated in
+  exactly one module with the `tool_*` handlers it names. agent.rs keeps only the
+  approval orchestration around the dispatch call.
