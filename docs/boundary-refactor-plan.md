@@ -1,6 +1,8 @@
 # Boundary Refactor Plan: fugue
 
-Status: phase 2 of 5 | Started: 2026-08-05
+Status: complete — phase 5 verified (build + 59/59 tests green from clean, no
+warnings). Followed by clean-code over the touched hotspots, per normal handoff.
+| Started: 2026-08-05
 
 Context: the monolith decomposition (see `refactor-plan.md`, marked complete) and
 a clean-code pass are done. This campaign is the `refactor-legacy` pass: repair
@@ -133,3 +135,32 @@ Acyclic (verified by inspection of every `use crate::`).
   skills, active_skills, shell_policy, file_tracker, depth, tx, action_rx);
   hoisting it would mean a large-and-growing parameter bundle, i.e. replacing one
   smell with another. Noted, deliberately not changed this pass.
+
+## Consolidate                (Phase 5)
+
+- Old paths removed: the inline `read_file` tool body, the duplicated agent<->UI
+  signal literals, and the duplicated mutating-tool dispatch+summary are all gone.
+  Grep confirms the only remaining occurrences of the protocol tokens are in
+  `signals.rs` (owner) and the characterization tests that pin them.
+- Dependency rule verified acyclic from the current `use crate::` edges, including
+  the new `signals` module (signals -> api, skills; nothing imports signals'
+  dependents from below it). A cycle would not compile.
+- Boundaries enforced: Rust module privacy + explicit `use crate::` edges are the
+  mechanism — a module's dependencies are named, so a cycle or a leaf importing a
+  dependent fails the build. `signals` constants are `pub(crate)`; file_tools' tool
+  helpers are the single home.
+- Documented final structure in `docs/architecture.md` (module map, dependency rule,
+  the three boundaries that must stay).
+- Full clean build + `cargo test` from `cargo clean`: 59 tests pass, 0 fail, 0
+  warnings.
+- Files: added `src/signals.rs`; touched `file_tools.rs`, `agent.rs`, `ui.rs`,
+  `main.rs`, `docs/architecture.md`, this plan.
+
+Noted-but-deferred (candidate bugs / future work, NOT changed here):
+- `fetch_llm_response`'s `dispatch_agents` body remains inline (parameter-bundle
+  problem; see move 5). If the loop ever gains a context struct, that branch is the
+  candidate to route through it.
+- The shell-policy explanation prose is repeated (as *text*) in tools.rs
+  (run_command description), menu.rs (mode switch notes), and policy.rs comments —
+  a documentation-only duplication, not code; reconciled only if it drifts badly.
+
