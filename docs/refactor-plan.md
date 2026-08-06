@@ -1,6 +1,6 @@
 # Refactor Plan: fugue
 
-Status: phase 2 of 5 (safety net) | Started: 2026-08-04
+Status: phase 4 of 5 (extract) — api.rs done | Started: 2026-08-04
 
 ## Context
 
@@ -103,7 +103,7 @@ tui = ratatui + crossterm + syntect + textwrap.
 ## Move Checklist           (Phase 4, dependency order; leaf-first)
 
 - [x] extract-leaf-module: api wire types (lines 110-168 + supporting) -> src/api.rs
-- [ ] extract-leaf-module: skills + prompt gen (lines 170-293 + Skill type) -> src/skills.rs
+- [x] extract-leaf-module: skills + prompt gen (lines 170-293 + Skill type) -> src/skills.rs
 - [ ] extract-leaf-module: policy + cost limits (lines 295-405) -> src/policy.rs
 - [ ] extract-leaf-module: file tools + edit-safety protocol (lines 407-1359) -> src/file_tools.rs
 - [ ] extract-pure-module: get_tools schema surface (lines 1360-1635) -> src/tools.rs
