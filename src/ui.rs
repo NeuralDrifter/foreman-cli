@@ -11,7 +11,7 @@ use ratatui::{
     style::{Color, Modifier, Style},
     widgets::{Block, Borders, Clear, List, ListItem, Paragraph},
     text::{Line, Span},
-    Terminal,
+    Frame, Terminal,
 };
 use std::io;
 use syntect::easy::HighlightLines;
@@ -169,6 +169,170 @@ fn push_code_fence_line(messages: &mut Vec<ListItem<'static>>, line: &str, chat_
     messages.push(ListItem::new(Line::from(fence_spans)));
 }
 
+/// Draw the search-mode banner or the text input box into the bottom chat chunk.
+/// Also positions the text cursor so the caret follows the (possibly scrolled)
+/// tail of the line being typed.
+fn render_input_box(f: &mut Frame<'_>, app: &App, chat_chunks: &[Rect], is_searching: bool, input_title: &str) {
+    if is_searching {
+        let match_text = if app.search_match_lines.is_empty() {
+            "No matches found. [Esc] to cancel.".to_string()
+        } else {
+            format!("Match {} of {} | [n] Next | [p] Prev | [Esc] Cancel", app.current_search_index + 1, app.search_match_lines.len())
+        };
+        let input_box = Paragraph::new(match_text)
+            .block(Block::default().title(" Search Mode ").borders(Borders::ALL).style(Style::default().fg(Color::Yellow)))
+            .style(Style::default().fg(Color::White));
+        f.render_widget(input_box, chat_chunks[1]);
+        return;
+    }
+
+    let inner_width = chat_chunks[1].width.saturating_sub(2); // subtract left/right borders
+    let max_text_len = inner_width.saturating_sub(2) as usize; // subtract space for "> "
+
+    // If the text is longer than the box, scroll it to the left so we always see the end
+    let display_text = if app.input_buffer.chars().count() > max_text_len {
+        let skip = app.input_buffer.chars().count() - max_text_len;
+        app.input_buffer.chars().skip(skip).collect::<String>()
+    } else {
+        app.input_buffer.clone()
+    };
+
+    let input_text = format!("> {}", display_text);
+    let input_border_color = if app.active_menu_index.is_none() { Color::Blue } else { Color::DarkGray };
+    let input_box = Paragraph::new(input_text)
+        .block(Block::default().title(input_title).borders(Borders::ALL).style(Style::default().fg(input_border_color)))
+        .style(Style::default().fg(Color::White));
+
+    f.render_widget(input_box, chat_chunks[1]);
+
+    if app.active_menu_index.is_none() && !app.is_waiting_for_llm {
+        // The cursor x starts at chunk.x (0), +1 for border, +2 for "> ", so +3 total offset
+        f.set_cursor_position((
+            chat_chunks[1].x + 3 + display_text.chars().count() as u16,
+            chat_chunks[1].y + 1,
+        ));
+    }
+}
+
+/// The items shown in the Tools dropdown, reflecting the live shell-policy and
+/// auto-approve toggles.
+fn tool_menu_items(app: &App) -> Vec<String> {
+    vec![
+        "Terminal".to_string(),
+        "File Explorer".to_string(),
+        "Git".to_string(),
+        if app.shell_policy == ShellPolicy::Unrestricted { "[*] Shell: On (unrestricted)" } else { "[ ] Shell: On (unrestricted)" }.to_string(),
+        if app.shell_policy == ShellPolicy::NoShell { "[*] Shell: Off (no commands)" } else { "[ ] Shell: Off (no commands)" }.to_string(),
+        if app.auto_approve_tools.load(std::sync::atomic::Ordering::SeqCst) { "[*] Bypass Permissions (Autonomous)" } else { "[ ] Bypass Permissions" }.to_string(),
+    ]
+}
+
+/// Render the open dropdown below its menu button.
+fn render_dropdown(f: &mut Frame<'_>, app: &mut App) {
+    let Some(menu_idx) = app.active_menu_index else { return };
+    let items = match menu_idx {
+        0 => vec!["New".to_string(), "Import".to_string(), "Export".to_string(), "Quit".to_string()],
+        1 => vec!["Undo".to_string(), "Redo".to_string(), "Cut".to_string(), "Copy".to_string(), "Paste".to_string()],
+        2 => vec!["DeepSeek".to_string(), "OpenAI".to_string(), "Anthropic".to_string(), "Local".to_string()],
+        3 => tool_menu_items(app),
+        4 => vec!["Find in Chat...".to_string(), "Find File...".to_string()],
+        5 => vec!["View Installed Skills...".to_string(), "Install from URL...".to_string()],
+        6 => vec!["About".to_string(), "Documentation".to_string()],
+        _ => vec![],
+    };
+
+    let list_items: Vec<ListItem> = items.iter().map(|s| ListItem::new(s.as_str())).collect();
+    let button_area = app.menu_button_areas[menu_idx];
+    let width = items.iter().map(|i| i.len()).max().unwrap_or(10) as u16 + 4;
+    let height = items.len() as u16 + 2;
+
+    let dropdown_area = Rect { x: button_area.x, y: button_area.y + 1, width, height };
+    app.dropdown_area = dropdown_area;
+
+    f.render_widget(Clear, dropdown_area);
+    let list = List::new(list_items)
+        .block(Block::default().borders(Borders::ALL))
+        .style(Style::default().bg(Color::LightCyan).fg(Color::Black))
+        .highlight_style(Style::default().bg(Color::Blue).fg(Color::White).add_modifier(Modifier::BOLD));
+    f.render_stateful_widget(list, dropdown_area, &mut app.dropdown_state);
+}
+
+/// Render whichever popup is currently open, centred on `size`.
+fn render_popup(f: &mut Frame<'_>, app: &mut App, size: Rect) {
+    let Some(popup) = &mut app.popup else { return };
+    let area = centered_rect(60, 30, size);
+    f.render_widget(Clear, area);
+    match popup {
+        PopupType::Message(msg) => {
+            let block = Block::default().title(" Notice ").borders(Borders::ALL).style(Style::default().bg(Color::Blue).fg(Color::White));
+            let p = Paragraph::new(msg.as_str()).block(block).alignment(ratatui::layout::Alignment::Center);
+            f.render_widget(p, area);
+        }
+        PopupType::ImportWarning { selected } => {
+            let block = Block::default().title(" Warning! ").borders(Borders::ALL).style(Style::default().bg(Color::Red).fg(Color::White));
+            let text = "\nYou have unsaved chat history!\nIf you import now, your current session will be DELETED.\n\n";
+            let opt0 = if *selected == 0 { "[ > IMPORT ONLY < ]" } else { "[ Import Only ]" };
+            let opt1 = if *selected == 1 { "[ > EXPORT & IMPORT < ]" } else { "[ Export & Import ]" };
+            let opt2 = if *selected == 2 { "[ > CANCEL < ]" } else { "[ Cancel ]" };
+            let content = format!("{}{:^20} {:^20} {:^20}", text, opt0, opt1, opt2);
+            let p = Paragraph::new(content).block(block).alignment(ratatui::layout::Alignment::Center);
+            f.render_widget(p, area);
+        }
+        PopupType::SearchPrompt { query } => {
+            let block = Block::default().title(" Find in Chat ").borders(Borders::ALL).style(Style::default().bg(Color::Blue).fg(Color::White));
+            let content = format!("\nSearch for:\n> {}\n", query);
+            let p = Paragraph::new(content).block(block).alignment(ratatui::layout::Alignment::Center);
+            f.render_widget(p, area);
+        }
+        PopupType::FileSelector { is_export, entries, list_state, .. } => {
+            let title = if *is_export { " Export Chat " } else { " Import Chat " };
+            let block = Block::default().title(title).borders(Borders::ALL).style(Style::default().bg(Color::Cyan).fg(Color::Black));
+
+            let items: Vec<ListItem> = entries.iter().map(|e| {
+                let style = if e.is_special_save {
+                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD).bg(Color::Black)
+                } else if e.is_dir {
+                    Style::default().fg(Color::Blue)
+                } else {
+                    Style::default().fg(Color::Black)
+                };
+                ListItem::new(e.name.as_str()).style(style)
+            }).collect();
+
+            let list = List::new(items)
+                .block(block)
+                .highlight_style(Style::default().bg(Color::Blue).fg(Color::White).add_modifier(Modifier::BOLD));
+            f.render_stateful_widget(list, area, list_state);
+        }
+        PopupType::SkillViewer { list_state } => {
+            let block = Block::default().title(" Installed Skills ").borders(Borders::ALL).style(Style::default().bg(Color::Blue).fg(Color::White));
+            if app.skills.is_empty() {
+                let p = Paragraph::new("\n\nNo skills installed yet.\n\nPress [Esc] to return.").block(block).alignment(ratatui::layout::Alignment::Center);
+                f.render_widget(p, area);
+            } else {
+                let items: Vec<ListItem> = app.skills.iter().map(|s| {
+                    ListItem::new(format!("{} - {}", s.name, s.description))
+                }).collect();
+                let list = List::new(items).block(block)
+                    .highlight_style(Style::default().bg(Color::White).fg(Color::Blue).add_modifier(Modifier::BOLD));
+                f.render_stateful_widget(list, area, list_state);
+            }
+        }
+        PopupType::SkillInstallerPrompt { url } => {
+            let block = Block::default().title(" Install Skill from Raw GitHub URL ").borders(Borders::ALL).style(Style::default().bg(Color::Blue).fg(Color::White));
+            let content = format!("\nPaste Raw URL below and hit [Enter]:\n\n> {}\n\n[Esc] to Cancel", url);
+            let p = Paragraph::new(content).block(block).alignment(ratatui::layout::Alignment::Center);
+            f.render_widget(p, area);
+        }
+        PopupType::CommandApproval { cmd } => {
+            let block = Block::default().title(" Tool Approval ").borders(Borders::ALL).style(Style::default().bg(Color::Red).fg(Color::White));
+            let content = format!("\nThe agent wants to run the following command:\n\n> {}\n\nAllow execution? [Y/N]", cmd);
+            let p = Paragraph::new(content).block(block).alignment(ratatui::layout::Alignment::Center).wrap(ratatui::widgets::Wrap { trim: true });
+            f.render_widget(p, area);
+        }
+    }
+}
+
 pub(crate) async fn run_app<B: Backend<Error = io::Error>>(terminal: &mut Terminal<B>, app: &mut App) -> io::Result<()> {
     let menu_titles = [" File ", " Edit ", " Providers ", " Tools ", " Search ", " Skills ", " Help "];
     
@@ -266,161 +430,13 @@ pub(crate) async fn run_app<B: Backend<Error = io::Error>>(terminal: &mut Termin
             f.render_stateful_widget(chat_list, chat_chunks[0], &mut app.chat_scroll_state);
 
             let input_title = if app.is_waiting_for_llm { " Input (Thinking...) " } else { " Input " };
-            
-            if is_searching {
-                let match_text = if app.search_match_lines.is_empty() {
-                    "No matches found. [Esc] to cancel.".to_string()
-                } else {
-                    format!("Match {} of {} | [n] Next | [p] Prev | [Esc] Cancel", app.current_search_index + 1, app.search_match_lines.len())
-                };
-                let input_box = Paragraph::new(match_text)
-                    .block(Block::default().title(" Search Mode ").borders(Borders::ALL).style(Style::default().fg(Color::Yellow)))
-                    .style(Style::default().fg(Color::White));
-                f.render_widget(input_box, chat_chunks[1]);
-            } else {
-                // Calculate how much horizontal space we have for text
-                let inner_width = chat_chunks[1].width.saturating_sub(2); // subtract left/right borders
-                let max_text_len = inner_width.saturating_sub(2) as usize; // subtract space for "> "
-
-                // If the text is longer than the box, scroll it to the left so we always see the end
-                let display_text = if app.input_buffer.chars().count() > max_text_len {
-                    let skip = app.input_buffer.chars().count() - max_text_len;
-                    app.input_buffer.chars().skip(skip).collect::<String>()
-                } else {
-                    app.input_buffer.clone()
-                };
-
-                let input_text = format!("> {}", display_text);
-                let input_border_color = if app.active_menu_index.is_none() { Color::Blue } else { Color::DarkGray };
-                let input_box = Paragraph::new(input_text)
-                    .block(Block::default().title(input_title).borders(Borders::ALL).style(Style::default().fg(input_border_color)))
-                    .style(Style::default().fg(Color::White));
-                
-                f.render_widget(input_box, chat_chunks[1]);
-                
-                if app.active_menu_index.is_none() && !app.is_waiting_for_llm {
-                    // The cursor x starts at chunk.x (0), +1 for border, +2 for "> ", so +3 total offset
-                    f.set_cursor_position((
-                        chat_chunks[1].x + 3 + display_text.chars().count() as u16,
-                        chat_chunks[1].y + 1,
-                    ));
-                }
-            }
+            render_input_box(f, app, &chat_chunks, is_searching, input_title);
 
             // --- 3. Dropdown Popups ---
-            if let Some(menu_idx) = app.active_menu_index {
-                let items = match menu_idx {
-                    0 => vec!["New", "Import", "Export", "Quit"],
-                    1 => vec!["Undo", "Redo", "Cut", "Copy", "Paste"],
-                    2 => vec!["DeepSeek", "OpenAI", "Anthropic", "Local"],
-                    3 => vec![
-                        "Terminal",
-                        "File Explorer",
-                        "Git",
-                        if app.shell_policy == ShellPolicy::Unrestricted { "[*] Shell: On (unrestricted)" } else { "[ ] Shell: On (unrestricted)" },
-                        if app.shell_policy == ShellPolicy::NoShell { "[*] Shell: Off (no commands)" } else { "[ ] Shell: Off (no commands)" },
-                        if app.auto_approve_tools.load(std::sync::atomic::Ordering::SeqCst) { "[*] Bypass Permissions (Autonomous)" } else { "[ ] Bypass Permissions" },
-                    ],
-                    4 => vec!["Find in Chat...", "Find File..."],
-                    5 => vec!["View Installed Skills...", "Install from URL..."],
-                    6 => vec!["About", "Documentation"],
-                    _ => vec![],
-                };
-
-                let list_items: Vec<ListItem> = items.iter().map(|s| ListItem::new(*s)).collect();
-                
-                let button_area = app.menu_button_areas[menu_idx];
-                let width = items.iter().map(|i| i.len()).max().unwrap_or(10) as u16 + 4;
-                let height = items.len() as u16 + 2;
-                
-                let dropdown_area = Rect { x: button_area.x, y: button_area.y + 1, width, height };
-                app.dropdown_area = dropdown_area;
-                
-                f.render_widget(Clear, dropdown_area);
-                
-                let list = List::new(list_items)
-                    .block(Block::default().borders(Borders::ALL))
-                    .style(Style::default().bg(Color::LightCyan).fg(Color::Black)) 
-                    .highlight_style(Style::default().bg(Color::Blue).fg(Color::White).add_modifier(Modifier::BOLD));
-                    
-                f.render_stateful_widget(list, dropdown_area, &mut app.dropdown_state);
-            }
+            render_dropdown(f, app);
 
             // --- 4. Popups ---
-            if let Some(popup) = &mut app.popup {
-                let area = centered_rect(60, 30, size);
-                f.render_widget(Clear, area);
-                match popup {
-                    PopupType::Message(msg) => {
-                        let block = Block::default().title(" Notice ").borders(Borders::ALL).style(Style::default().bg(Color::Blue).fg(Color::White));
-                        let p = Paragraph::new(msg.as_str()).block(block).alignment(ratatui::layout::Alignment::Center);
-                        f.render_widget(p, area);
-                    }
-                    PopupType::ImportWarning { selected } => {
-                        let block = Block::default().title(" Warning! ").borders(Borders::ALL).style(Style::default().bg(Color::Red).fg(Color::White));
-                        let text = "\nYou have unsaved chat history!\nIf you import now, your current session will be DELETED.\n\n";
-                        let opt0 = if *selected == 0 { "[ > IMPORT ONLY < ]" } else { "[ Import Only ]" };
-                        let opt1 = if *selected == 1 { "[ > EXPORT & IMPORT < ]" } else { "[ Export & Import ]" };
-                        let opt2 = if *selected == 2 { "[ > CANCEL < ]" } else { "[ Cancel ]" };
-                        let content = format!("{}{:^20} {:^20} {:^20}", text, opt0, opt1, opt2);
-                        let p = Paragraph::new(content).block(block).alignment(ratatui::layout::Alignment::Center);
-                        f.render_widget(p, area);
-                    }
-                    PopupType::SearchPrompt { query } => {
-                        let block = Block::default().title(" Find in Chat ").borders(Borders::ALL).style(Style::default().bg(Color::Blue).fg(Color::White));
-                        let content = format!("\nSearch for:\n> {}\n", query);
-                        let p = Paragraph::new(content).block(block).alignment(ratatui::layout::Alignment::Center);
-                        f.render_widget(p, area);
-                    }
-                    PopupType::FileSelector { is_export, entries, list_state, .. } => {
-                        let title = if *is_export { " Export Chat " } else { " Import Chat " };
-                        let block = Block::default().title(title).borders(Borders::ALL).style(Style::default().bg(Color::Cyan).fg(Color::Black));
-                        
-                        let items: Vec<ListItem> = entries.iter().map(|e| {
-                            let style = if e.is_special_save {
-                                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD).bg(Color::Black)
-                            } else if e.is_dir {
-                                Style::default().fg(Color::Blue)
-                            } else {
-                                Style::default().fg(Color::Black)
-                            };
-                            ListItem::new(e.name.as_str()).style(style)
-                        }).collect();
-                        
-                        let list = List::new(items)
-                            .block(block)
-                            .highlight_style(Style::default().bg(Color::Blue).fg(Color::White).add_modifier(Modifier::BOLD));
-                            
-                        f.render_stateful_widget(list, area, list_state);
-                    }
-                    PopupType::SkillViewer { list_state } => {
-                        let block = Block::default().title(" Installed Skills ").borders(Borders::ALL).style(Style::default().bg(Color::Blue).fg(Color::White));
-                        if app.skills.is_empty() {
-                            let p = Paragraph::new("\n\nNo skills installed yet.\n\nPress [Esc] to return.").block(block).alignment(ratatui::layout::Alignment::Center);
-                            f.render_widget(p, area);
-                        } else {
-                            let items: Vec<ListItem> = app.skills.iter().map(|s| {
-                                ListItem::new(format!("{} - {}", s.name, s.description))
-                            }).collect();
-                            let list = List::new(items).block(block)
-                                .highlight_style(Style::default().bg(Color::White).fg(Color::Blue).add_modifier(Modifier::BOLD));
-                            f.render_stateful_widget(list, area, list_state);
-                        }
-                    }
-                    PopupType::SkillInstallerPrompt { url } => {
-                        let block = Block::default().title(" Install Skill from Raw GitHub URL ").borders(Borders::ALL).style(Style::default().bg(Color::Blue).fg(Color::White));
-                        let content = format!("\nPaste Raw URL below and hit [Enter]:\n\n> {}\n\n[Esc] to Cancel", url);
-                        let p = Paragraph::new(content).block(block).alignment(ratatui::layout::Alignment::Center);
-                        f.render_widget(p, area);
-                    }
-                    PopupType::CommandApproval { cmd } => {
-                        let block = Block::default().title(" Tool Approval ").borders(Borders::ALL).style(Style::default().bg(Color::Red).fg(Color::White));
-                        let content = format!("\nThe agent wants to run the following command:\n\n> {}\n\nAllow execution? [Y/N]", cmd);
-                        let p = Paragraph::new(content).block(block).alignment(ratatui::layout::Alignment::Center).wrap(ratatui::widgets::Wrap { trim: true });
-                        f.render_widget(p, area);
-                    }
-                }
-            }
+            render_popup(f, app, size);
         })?;
 
         // --- ASYNC EVENT POLLING ---
