@@ -100,9 +100,9 @@ Acyclic (verified by inspection of every `use crate::`).
   | summarize_mutation match arms | derive from file_tools mutating-set |
   | "DONE"/"PERMISSION_REQUEST"..." | shared signal constants, one module |
 - Move checklist (risk order):
-  1. intro-protocol-seam: add a behavior-pinning test for the signal protocol.
-  2. extract-read-file-tool: inline read_file -> file_tools::tool_read_file,
-     agent calls it. (deletes nothing; file_tools gains a function)
+  1. [x] intro-protocol-seam: add a behavior-pinning test for the signal protocol.
+  2. [x] extract-read-file-tool: inline read_file -> file_tools::tool_read_file,
+     agent calls it. + characterization test pinning the slice/read-tracking rule.
   3. extract-shared-kernel: the signal-prefix constants into one module.
   4. dedup-mutating-set: summarize_mutation derives from the file_tools list.
   5. tidy-dispatch-chain: extract remaining per-tool bodies to named helpers.
@@ -112,3 +112,7 @@ Acyclic (verified by inspection of every `use crate::`).
 - 2026-08-05: This is a boundary campaign (refactor-legacy), not another clean-code
   pass. The clean-code pass already flattened the visual noise; here we fix *where
   logic lives* and *who may depend on what*.
+- 2026-08-05: move 2 — after extracting `tool_read_file`, the file-tools boundary
+  is consistent again: every file tool (list/search/read/write/edit/copy/delete/
+  move/create) is a `tool_*` in file_tools.rs and the agent loop only dispatches.
+  `agent.rs` no longer holds any part of the edit-safety/read-tracking protocol.

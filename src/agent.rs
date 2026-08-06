@@ -207,43 +207,7 @@ pub(crate) fn fetch_llm_response(
                                     
                                     if call.function.name == "read_file" {
                                         if let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.function.arguments) {
-                                            if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
-                                                match std::fs::read_to_string(path) {
-                                                    Ok(content) => {
-                                                        let start_line = args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
-                                                        let end_line = args.get("end_line").and_then(|v| v.as_u64()).unwrap_or(usize::MAX as u64) as usize;
-                                                        
-                                                        let lines: Vec<&str> = content.lines().collect();
-                                                        let total_lines = lines.len();
-                                                        let start_idx = start_line.saturating_sub(1).min(total_lines);
-                                                        let end_idx = end_line.min(total_lines);
-                                                        
-                                                        let mut chunk_output = String::new();
-                                                        if start_idx < end_idx {
-                                                            for (i, line) in lines[start_idx..end_idx].iter().enumerate() {
-                                                                chunk_output.push_str(&format!("{}: {}\n", start_idx + i + 1, line));
-                                                            }
-                                                        }
-                                                        
-                                                        tool_output = format!("File: {} ({} lines total)\nShowing lines {} to {}:\n{}", path, total_lines, start_idx + 1, end_idx, chunk_output);
-
-                                                        // Only count lines that actually reached the model. Output over
-                                                        // the limit is truncated below, so claiming those lines were
-                                                        // read would let a whole-file write proceed on a partial view.
-                                                        if tool_output.len() <= TOOL_OUTPUT_LIMIT && start_idx < end_idx {
-                                                            if let Ok(mut guard) = file_tracker.lock() {
-                                                                guard.note_read(path, &content, start_idx + 1, end_idx);
-                                                            }
-                                                        } else if tool_output.len() > TOOL_OUTPUT_LIMIT {
-                                                            tool_output.push_str(
-                                                                "\n[NOTE: this output exceeds the size limit and was cut short, so these lines do NOT \
-                                                                 count as read. Re-read in smaller ranges using start_line and end_line.]",
-                                                            );
-                                                        }
-                                                    }
-                                                    Err(e) => tool_output = format!("Error: {}", e)
-                                                }
-                                            }
+                                            tool_output = tool_read_file(&args, &file_tracker);
                                         }
                                     } else if tool_mutates_filesystem(&call.function.name) {
                                         // Pure std::fs operations, but they change the user's files,

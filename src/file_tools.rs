@@ -171,6 +171,58 @@ pub(crate) fn tool_search_files(args: &serde_json::Value) -> String {
     }
 }
 
+/// Read a file into the model-facing output, honoring `start_line`/`end_line`
+/// and the read-before-write tracker.
+///
+/// The single most important rule here: only the lines that actually reach the
+/// model count as "read". Output over `TOOL_OUTPUT_LIMIT` is truncated *below*
+/// this function by the the agent loop, so claiming those lines were read would
+/// let a whole-file write proceed on a partial view. Hence `note_read` is called
+/// only when the produced output is within the limit.
+pub(crate) fn tool_read_file(args: &serde_json::Value, tracker: &std::sync::Arc<std::sync::Mutex<FileTracker>>) -> String {
+    let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
+        return "Error: 'path' is required".to_string();
+    };
+
+    match std::fs::read_to_string(path) {
+        Ok(content) => {
+            let start_line = args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+            let end_line = args.get("end_line").and_then(|v| v.as_u64()).unwrap_or(usize::MAX as u64) as usize;
+
+            let lines: Vec<&str> = content.lines().collect();
+            let total_lines = lines.len();
+            let start_idx = start_line.saturating_sub(1).min(total_lines);
+            let end_idx = end_line.min(total_lines);
+
+            let mut chunk_output = String::new();
+            if start_idx < end_idx {
+                for (i, line) in lines[start_idx..end_idx].iter().enumerate() {
+                    chunk_output.push_str(&format!("{}: {}\n", start_idx + i + 1, line));
+                }
+            }
+
+            let mut tool_output = format!("File: {} ({} lines total)\nShowing lines {} to {}:\n{}", path, total_lines, start_idx + 1, end_idx, chunk_output);
+
+            // Only count lines that actually reached the model. Output over the
+            // limit is truncated below, so claiming those lines were read would
+            // let a whole-file write proceed on a partial view.
+            if tool_output.len() <= TOOL_OUTPUT_LIMIT && start_idx < end_idx {
+                if let Ok(mut guard) = tracker.lock() {
+                    guard.note_read(path, &content, start_idx + 1, end_idx);
+                }
+            } else if tool_output.len() > TOOL_OUTPUT_LIMIT {
+                tool_output.push_str(
+                    "\n[NOTE: this output exceeds the size limit and was cut short, so these lines do NOT \
+                     count as read. Re-read in smaller ranges using start_line and end_line.]",
+                );
+            }
+
+            tool_output
+        }
+        Err(e) => format!("Error: {}", e),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Edit safety protocol.
 //
@@ -1164,6 +1216,34 @@ mod line_range_tests {
         assert!(names.contains(&"delete_lines".to_string()));
         assert!(tool_mutates_filesystem("copy_lines"), "copy_lines writes the destination");
         assert!(tool_mutates_filesystem("delete_lines"));
+    }
+
+    /// A read_file slice returns exactly the requested lines, 1-indexed, and
+    /// marks only that range as read in the tracker — the slice, not the whole
+    /// file.
+    #[test]
+    fn read_file_returns_the_requested_slice_and_counts_only_it_as_read() {
+        let dir = temp("fugue_read_file_slice");
+        let t = arc_tracker();
+        let p = dir.join("f.rs");
+        std::fs::write(&p, "a\nb\nc\nd\ne\n").unwrap();
+        let path = p.to_string_lossy().to_string();
+
+        let out = tool_read_file(&serde_json::json!({"path": path, "start_line": 2, "end_line": 4}), &t);
+        assert!(out.contains("(5 lines total)"), "must report total lines: {out}");
+        assert!(out.contains("Showing lines 2 to 4:"), "header: {out}");
+        assert!(out.contains("2: b"), "line 2: {out}");
+        assert!(out.contains("3: c"), "line 3: {out}");
+        assert!(out.contains("4: d"), "line 4: {out}");
+        assert!(!out.contains("1: a"), "must not include line 1: {out}");
+
+        // A slice of lines 2-4 must not satisfy the whole-file read gate: a
+        // whole-file replace would still be refused as covering unread lines.
+        let whole_file = tool_write_file(
+            &serde_json::json!({"path": path, "content": "replacement\n"}),
+            &t,
+        );
+        assert!(whole_file.starts_with("REFUSED"), "partial read must not permit a whole-file replace: {whole_file}");
     }
 }
 
