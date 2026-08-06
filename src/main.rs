@@ -40,6 +40,9 @@ use tools::*;
 mod agent;
 use agent::*;
 
+mod state;
+use state::*;
+
 #[derive(Parser, Debug)]
 #[command(name = "fugue")]
 #[command(about = "An agentic CLI for coding and work", long_about = None)]
@@ -48,76 +51,6 @@ struct Args {
     task: Option<String>,
 }
 
-#[derive(Clone)]
-struct FileEntry {
-    name: String,
-    path: std::path::PathBuf,
-    is_dir: bool,
-    is_special_save: bool,
-}
-
-enum PopupType {
-    ImportWarning { selected: usize }, // 0: Import, 1: Export/Import, 2: Cancel
-    Message(String),
-    SearchPrompt { query: String },
-    FileSelector {
-        is_export: bool,
-        current_dir: std::path::PathBuf,
-        entries: Vec<FileEntry>,
-        list_state: ListState,
-    },
-    SkillViewer { list_state: ListState },
-    SkillInstallerPrompt { url: String },
-    CommandApproval { cmd: String },
-}
-
-struct App {
-    // Chat State
-    chat_history: Vec<ChatMessage>,
-    chat_scroll_state: ListState,
-    chat_line_count: usize,
-    auto_scroll: bool,
-    is_dirty: bool,
-    popup: Option<PopupType>,
-    input_buffer: String,
-    is_waiting_for_llm: bool,
-    
-    // Menu Bar State
-    active_menu_index: Option<usize>,
-    dropdown_state: ListState,
-    
-    // Hitboxes
-    menu_button_areas: Vec<Rect>,
-    dropdown_area: Rect,
-    
-    // API State
-    deepseek_key: Option<String>,
-    
-    // Search State
-    active_search_query: Option<String>,
-    search_match_lines: Vec<usize>,
-    current_search_index: usize,
-    
-    // Syntax Highlighting
-    syntax_set: SyntaxSet,
-    theme_set: ThemeSet,
-    
-    // Skills
-    skills: Vec<Skill>,
-    skill_tx: mpsc::UnboundedSender<Skill>,
-    skill_rx: mpsc::UnboundedReceiver<Skill>,
-    llm_action_tx: Option<mpsc::UnboundedSender<bool>>,
-    active_skills: Vec<String>,
-    shell_policy: ShellPolicy,
-    auto_approve_tools: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// Which files have been read, and at what content — the basis of the
-    /// read-before-write and staleness checks. Shared with the LLM task.
-    file_tracker: std::sync::Arc<std::sync::Mutex<FileTracker>>,
-    
-    // Abort State
-    llm_task_handle: Option<tokio::task::JoinHandle<()>>,
-    last_escape_time: Option<std::time::Instant>,
-}
 
 // ---------------------------------------------------------------------------
 #[cfg(test)]
