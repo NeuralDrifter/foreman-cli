@@ -3,6 +3,7 @@ use crate::skills::*;
 use crate::policy::*;
 use crate::file_tools::*;
 use crate::tools::get_tools;
+use crate::signals::*;
 use std::io;
 use std::process::Command;
 use tokio::sync::mpsc;
@@ -37,7 +38,7 @@ struct DoneOnDrop(mpsc::UnboundedSender<ChatMessage>);
 
 impl Drop for DoneOnDrop {
     fn drop(&mut self) {
-        let _ = self.0.send(sys_msg("DONE".to_string()));
+        let _ = self.0.send(done_chat_message());
     }
 }
 
@@ -233,10 +234,10 @@ pub(crate) fn fetch_llm_response(
                                             // backed up, and git is the backstop. Prefer dispatching agents
                                             // for read-and-report work.
                                             if auto_approve_tools.load(std::sync::atomic::Ordering::SeqCst) {
-                                                let _ = tx.send(sys_msg(format!("AUTO_APPROVED: {}", summary)));
+                                                let _ = tx.send(sys_msg(format!("{}{}", AUTO_APPROVED, summary)));
                                                 tool_output = dispatch_mutating_tool(&call.function.name, &args, &file_tracker);
                                             } else {
-                                                let _ = tx.send(sys_msg(format!("PERMISSION_REQUEST: {}", summary)));
+                                                let _ = tx.send(sys_msg(format!("{}{}", PERMISSION_REQUEST, summary)));
                                                 if let Some(approved) = action_rx.recv().await {
                                                     tool_output = if approved {
                                                         dispatch_mutating_tool(&call.function.name, &args, &file_tracker)
@@ -276,13 +277,13 @@ pub(crate) fn fetch_llm_response(
                                                 };
 
                                                 if let Some(reason) = blocked_reason {
-                                                    let _ = tx.send(sys_msg(format!("BLOCKED: {}", cmd)));
+                                                    let _ = tx.send(sys_msg(format!("{}{}", BLOCKED, cmd)));
                                                     tool_output = reason;
                                                 } else if auto_approve_tools.load(std::sync::atomic::Ordering::SeqCst) {
-                                                    let _ = tx.send(sys_msg(format!("AUTO_APPROVED: {}", cmd)));
+                                                    let _ = tx.send(sys_msg(format!("{}{}", AUTO_APPROVED, cmd)));
                                                     tool_output = execute_command(cmd);
                                                 } else {
-                                                    let _ = tx.send(sys_msg(format!("PERMISSION_REQUEST: {}", cmd)));
+                                                    let _ = tx.send(sys_msg(format!("{}{}", PERMISSION_REQUEST, cmd)));
                                                     tool_output = if let Some(approved) = action_rx.recv().await {
                                                         if approved {
                                                             execute_command(cmd)
@@ -303,7 +304,7 @@ pub(crate) fn fetch_llm_response(
                                                         if !active_skills.contains(&resolved) {
                                                             active_skills.push(resolved.clone());
                                                         }
-                                                        let _ = tx.send(sys_msg(format!("SKILL_ACTIVATE: {}", resolved)));
+                                                        let _ = tx.send(sys_msg(format!("{}{}", SKILL_ACTIVATE, resolved)));
                                                         tool_output = format!("Skill '{}' is now ACTIVE and fully loaded in context. Your system prompt has been dynamically updated.", resolved);
                                                     }
                                                     None => {
@@ -322,7 +323,7 @@ pub(crate) fn fetch_llm_response(
                                                 let resolved = resolve_skill_name(&skills, name)
                                                     .unwrap_or_else(|| name.to_string());
                                                 active_skills.retain(|s| s != &resolved);
-                                                let _ = tx.send(sys_msg(format!("SKILL_DEACTIVATE: {}", resolved)));
+                                                let _ = tx.send(sys_msg(format!("{}{}", SKILL_DEACTIVATE, resolved)));
                                                 tool_output = format!("Skill '{}' is now DEACTIVATED and removed from context.", resolved);
                                             }
                                         }
@@ -380,7 +381,7 @@ pub(crate) fn fetch_llm_response(
                                                             let collect = async {
                                                                 let mut result = String::new();
                                                                 while let Some(msg) = dummy_rx.recv().await {
-                                                                    if msg.role == "system" && msg.content == Some("DONE".to_string()) {
+                                                                    if msg.role == "system" && msg.content.as_deref().is_some_and(is_done) {
                                                                         break;
                                                                     }
                                                                     if msg.role == "assistant" {
@@ -491,19 +492,10 @@ pub(crate) fn fetch_llm_response(
 // ---------------------------------------------------------------------------
 #[cfg(test)]
 mod signal_protocol_tests {
-    /// The one sentinel whose value must match exactly (not just prefix): the
-    /// UI keys its input-unlock on this. Changes to how the agent finishes must
-    /// not change what the UI compares against.
-    const DONE: &str = "DONE";
-
-    /// Prefixes the agent prefixes a detail onto. The UI matches with
-    /// `starts_with("<prefix> ")` and strips it, so the trailing space is part
-    /// of the wire format.
-    const PERMISSION_REQUEST: &str = "PERMISSION_REQUEST: ";
-    const AUTO_APPROVED: &str = "AUTO_APPROVED: ";
-    const BLOCKED: &str = "BLOCKED: ";
-    const SKILL_ACTIVATE: &str = "SKILL_ACTIVATE: ";
-    const SKILL_DEACTIVATE: &str = "SKILL_DEACTIVATE: ";
+    // The protocol tokens are imported from the shared `signals` module. These
+    // tests pin them against the original wire literal so extraction cannot
+    // drift a byte.
+    use super::*;
 
     #[test]
     fn sentinel_and_prefixes_are_stable() {
@@ -519,15 +511,29 @@ mod signal_protocol_tests {
         assert!(SKILL_DEACTIVATE.ends_with(' '));
     }
 
-    /// The agent's actual send sites must produce exactly these tokens, so the
-    /// extraction that moves them into a shared module cannot change the wire
-    /// format. Each is the string the running agent constructs with `format!`.
+    /// The agent's send sites must produce exactly the original wire tokens. A
+    /// change to a shared constant, or to how a site formats it, fails here.
     #[test]
     fn agent_emits_exactly_these_protocol_constructs() {
-        assert_eq!(format!("PERMISSION_REQUEST: {}", "write_file"), PERMISSION_REQUEST.to_owned() + "write_file");
-        assert_eq!(format!("AUTO_APPROVED: {}", "run_command"), AUTO_APPROVED.to_owned() + "run_command");
-        assert_eq!(format!("BLOCKED: {}", "run_command"), BLOCKED.to_owned() + "run_command");
-        assert_eq!(format!("SKILL_ACTIVATE: {}", "clean-code"), SKILL_ACTIVATE.to_owned() + "clean-code");
-        assert_eq!(format!("SKILL_DEACTIVATE: {}", "clean-code"), SKILL_DEACTIVATE.to_owned() + "clean-code");
+        assert_eq!(format!("{}{}", PERMISSION_REQUEST, "write_file"), "PERMISSION_REQUEST: write_file");
+        assert_eq!(format!("{}{}", AUTO_APPROVED, "run_command"), "AUTO_APPROVED: run_command");
+        assert_eq!(format!("{}{}", BLOCKED, "run_command"), "BLOCKED: run_command");
+        assert_eq!(format!("{}{}", SKILL_ACTIVATE, "clean-code"), "SKILL_ACTIVATE: clean-code");
+        assert_eq!(format!("{}{}", SKILL_DEACTIVATE, "clean-code"), "SKILL_DEACTIVATE: clean-code");
+    }
+
+    /// The UI must still recognize the exact messages the agent sends, using
+    /// the same shared constants, so sender and receiver cannot drift apart.
+    #[test]
+    fn ui_recognizes_agent_messages() {
+        // Mirror of ui.rs's PERMISSION_REQUEST handling: starts_with + strip.
+        let perm = format!("{}{}", PERMISSION_REQUEST, "write_file");
+        assert!(perm.starts_with(PERMISSION_REQUEST));
+        assert_eq!(perm.strip_prefix(PERMISSION_REQUEST), Some("write_file"));
+
+        // DONE is matched byte-for-byte via the shared token.
+        let done = done_chat_message();
+        assert_eq!(done.role, "system");
+        assert!(is_done(done.content.as_deref().unwrap_or("")));
     }
 }

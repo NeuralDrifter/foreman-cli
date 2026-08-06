@@ -4,6 +4,7 @@ use crate::agent::fetch_llm_response;
 use crate::skills::{parse_skill, sys_msg};
 use crate::policy::ShellPolicy;
 use crate::api::ChatMessage;
+use crate::signals::*;
 use crossterm::event::{self, Event, KeyCode, KeyModifiers, MouseEventKind};
 use ratatui::{
     backend::Backend,
@@ -828,16 +829,16 @@ pub(crate) async fn run_app<B: Backend<Error = io::Error>>(terminal: &mut Termin
 
         // --- CHECK FOR LLM RESPONSES ---
         while let Ok(response) = rx.try_recv() {
-            if response.role == "system" && response.content.as_deref().unwrap_or("").starts_with("PERMISSION_REQUEST: ") {
-                let cmd = response.content.as_ref().unwrap().trim_start_matches("PERMISSION_REQUEST: ").to_string();
+            if response.role == "system" && response.content.as_deref().unwrap_or("").starts_with(PERMISSION_REQUEST) {
+                let cmd = response.content.as_ref().unwrap().trim_start_matches(PERMISSION_REQUEST).to_string();
                 app.popup = Some(PopupType::CommandApproval { cmd });
-            } else if response.role == "system" && response.content.as_deref().unwrap_or("").starts_with("SKILL_ACTIVATE: ") {
-                let skill = response.content.as_ref().unwrap().trim_start_matches("SKILL_ACTIVATE: ").to_string();
+            } else if response.role == "system" && response.content.as_deref().unwrap_or("").starts_with(SKILL_ACTIVATE) {
+                let skill = response.content.as_ref().unwrap().trim_start_matches(SKILL_ACTIVATE).to_string();
                 if !app.active_skills.contains(&skill) { app.active_skills.push(skill); }
-            } else if response.role == "system" && response.content.as_deref().unwrap_or("").starts_with("SKILL_DEACTIVATE: ") {
-                let skill = response.content.as_ref().unwrap().trim_start_matches("SKILL_DEACTIVATE: ").to_string();
+            } else if response.role == "system" && response.content.as_deref().unwrap_or("").starts_with(SKILL_DEACTIVATE) {
+                let skill = response.content.as_ref().unwrap().trim_start_matches(SKILL_DEACTIVATE).to_string();
                 app.active_skills.retain(|s| s != &skill);
-            } else if response.role == "system" && response.content == Some("DONE".to_string()) {
+            } else if response.role == "system" && is_done(response.content.as_deref().unwrap_or("")) {
                 app.is_waiting_for_llm = false; // Unblock the input box!
             } else {
                 app.chat_history.push(response);

@@ -103,7 +103,7 @@ Acyclic (verified by inspection of every `use crate::`).
   1. [x] intro-protocol-seam: add a behavior-pinning test for the signal protocol.
   2. [x] extract-read-file-tool: inline read_file -> file_tools::tool_read_file,
      agent calls it. + characterization test pinning the slice/read-tracking rule.
-  3. extract-shared-kernel: the signal-prefix constants into one module.
+  3. [x] extract-shared-kernel: the signal-prefix constants into one module.
   4. dedup-mutating-set: summarize_mutation derives from the file_tools list.
   5. tidy-dispatch-chain: extract remaining per-tool bodies to named helpers.
   6. consolidate: verify dependency rule, run build+test from clean, close plan.
@@ -116,3 +116,7 @@ Acyclic (verified by inspection of every `use crate::`).
   is consistent again: every file tool (list/search/read/write/edit/copy/delete/
   move/create) is a `tool_*` in file_tools.rs and the agent loop only dispatches.
   `agent.rs` no longer holds any part of the edit-safety/read-tracking protocol.
+- 2026-08-05: move 3 — new `src/signals.rs` owns the agent<->UI signal tokens + a
+  `done_chat_message()`/`is_done` helper. Both agent.rs (sender) and ui.rs (receiver)
+  import it; the duplicated string literals are gone. `signals` depends only on
+  api+skills, so it sits under both agent and ui — no cycle, rule preserved.

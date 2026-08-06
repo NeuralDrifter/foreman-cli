@@ -36,6 +36,8 @@ use state::*;
 
 mod menu;
 
+mod signals;
+
 mod ui;
 use ui::*;
 
