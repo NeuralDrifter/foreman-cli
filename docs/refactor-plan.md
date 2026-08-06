@@ -1,6 +1,6 @@
 # Refactor Plan: fugue
 
-Status: phase 4 of 5 (extract) — api.rs, skills.rs, policy.rs, file_tools.rs, tools.rs done | Started: 2026-08-04
+Status: phase 4 of 5 (extract) — api, skills, policy, file_tools, tools, agent done | Started: 2026-08-04
 
 ## Context
 
@@ -107,7 +107,7 @@ tui = ratatui + crossterm + syntect + textwrap.
 - [x] extract-leaf-module: policy + cost limits (lines 295-405) -> src/policy.rs
 - [x] extract-leaf-module: file tools + edit-safety protocol (lines 407-1359) -> src/file_tools.rs
 - [x] extract-pure-module: get_tools schema surface (lines 1360-1635) -> src/tools.rs
-- [ ] extract-agent-loop: fetch_llm_response + DoneOnDrop (lines 2555-3051) -> src/agent.rs
+- [x] extract-agent-loop: fetch_llm_response + DoneOnDrop + fetch_deepseek_key -> src/agent.rs
 - [ ] extract-data-types: App/PopupType/FileEntry -> src/state.rs
 - [ ] extract-menu: menu actions + history io (lines 3835-4033) -> src/menu.rs
 - [ ] thin-entry-point: run_app -> src/ui.rs; main.rs keeps wiring only
@@ -126,6 +126,11 @@ tui = ratatui + crossterm + syntect + textwrap.
 - 2026-08-04: The `App` struct owns `FileTracker`, `ShellPolicy`, `skills`, and
   the api key; `fetch_llm_response` takes these as parameters. Extraction of the
   agent loop and the TUI must keep handing them in, not hoist them up.
+- 2026-08-04: main.rs keeps `use tools::*` behind #[allow(unused_imports)]: the
+  non-test binary only reaches get_tools through agent.rs, but the in-main test
+  modules (tool_surface_tests, agent_containment_tests) call it via `use super::*`.
+  A plain `pub use` caused a 'no item is public enough' lint; the allow + comment
+  is the honest stopgap until those test modules move into their own files.
 - 2026-08-04: file_tools.rs exposes `tracker_key` as pub(crate) because the
   in-main.rs tests (self_copy alias spelling) reach it directly; otherwise it
   would be private.
