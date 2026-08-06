@@ -18,6 +18,157 @@ use syntect::easy::HighlightLines;
 use syntect::highlighting::Style as SynStyle;
 use tokio::sync::mpsc;
 
+/// Render the chat history as a horizontal list of terminal lines, each wrapped
+/// to `chat_inner_width`. Also returns a flag saying whether a search is active
+/// and the index into the list of every line matching that search, so the caller
+/// can drive scroll-selection and the "Match N of M" counter.
+fn build_chat_messages(app: &App, chat_inner_width: u16) -> (bool, Vec<ListItem<'static>>, Vec<usize>) {
+    let mut messages: Vec<ListItem<'static>> = Vec::new();
+    let mut search_matches: Vec<usize> = Vec::new();
+    let query = app.active_search_query.clone().unwrap_or_default().to_lowercase();
+    let is_searching = !query.is_empty();
+    let theme = &app.theme_set.themes["base16-ocean.dark"];
+
+    for m in &app.chat_history {
+        let (display_text, style) = message_display(m);
+        let mut in_code_block = false;
+        let mut current_language = String::new();
+
+        for line in display_text.lines() {
+            let mut is_code_fence = false;
+            if line.trim().starts_with("```") {
+                in_code_block = !in_code_block;
+                is_code_fence = true;
+                current_language = if in_code_block {
+                    line.trim().trim_start_matches("```").trim().to_string()
+                } else {
+                    String::new()
+                };
+            }
+
+            if is_searching && line.to_lowercase().contains(&query) {
+                let wrapped = textwrap::wrap(line, chat_inner_width as usize);
+                for w in wrapped {
+                    messages.push(ListItem::new(w.into_owned()).style(Style::default().bg(Color::Yellow).fg(Color::Black).add_modifier(Modifier::BOLD)));
+                    search_matches.push(messages.len() - 1);
+                }
+            } else if in_code_block && !is_code_fence {
+                push_highlighted_code_line(&mut messages, app, theme, line, &current_language, chat_inner_width);
+            } else if is_code_fence {
+                push_code_fence_line(&mut messages, line, chat_inner_width);
+            } else {
+                let wrapped_lines = textwrap::wrap(line, chat_inner_width as usize);
+                for w_line in wrapped_lines {
+                    messages.push(ListItem::new(Line::from(vec![Span::styled(w_line.into_owned(), style)])));
+                }
+            }
+        }
+    }
+    (is_searching, messages, search_matches)
+}
+
+/// The styled chat-line prefix + body for one history message.
+fn message_display(m: &ChatMessage) -> (String, Style) {
+    if m.role == "user" {
+        (format!("User: {}", m.content.as_deref().unwrap_or("")), Style::default().fg(Color::Yellow))
+    } else if m.role == "assistant" {
+        if let Some(content) = &m.content {
+            (format!("Agent: {}", content), Style::default().fg(Color::Green))
+        } else if let Some(calls) = &m.tool_calls {
+            let names: Vec<String> = calls.iter().map(|c| c.function.name.clone()).collect();
+            (format!("Agent is executing tools: {}", names.join(", ")), Style::default().fg(Color::Green))
+        } else {
+            (String::new(), Style::default().fg(Color::Green))
+        }
+    } else if m.role == "tool" {
+        (
+            format!(">> Tool Output [{}]:\n{}", m.name.as_deref().unwrap_or("unknown"), m.content.as_deref().unwrap_or("")),
+            Style::default().fg(Color::DarkGray),
+        )
+    } else {
+        (format!("System: {}", m.content.as_deref().unwrap_or("")), Style::default().fg(Color::DarkGray))
+    }
+}
+
+/// Syntax-highlight one plain-text line (not a fence) inside a code block and
+/// push it to `messages`, wrapped to `chat_inner_width`.
+fn push_highlighted_code_line(
+    messages: &mut Vec<ListItem<'static>>,
+    app: &App,
+    theme: &syntect::highlighting::Theme,
+    line: &str,
+    current_language: &str,
+    chat_inner_width: u16,
+) {
+    let id = chat_inner_width as usize;
+    let syntax = app
+        .syntax_set
+        .find_syntax_by_token(current_language)
+        .unwrap_or_else(|| app.syntax_set.find_syntax_plain_text());
+    let mut h = HighlightLines::new(syntax, theme);
+    let ranges: Vec<(SynStyle, &str)> = h.highlight_line(line, &app.syntax_set).unwrap_or_default();
+    let bg = Color::Rgb(30, 30, 40);
+
+    let mut current_wrapped_line: Vec<Span> = Vec::new();
+    let mut current_len = 0;
+
+    for (s_style, text) in ranges {
+        let fg = Color::Rgb(s_style.foreground.r, s_style.foreground.g, s_style.foreground.b);
+        let mut remaining_text = text;
+
+        while !remaining_text.is_empty() {
+            let space_left = id.saturating_sub(current_len);
+            if space_left == 0 {
+                messages.push(ListItem::new(Line::from(current_wrapped_line.clone())));
+                current_wrapped_line.clear();
+                current_len = 0;
+                continue;
+            }
+
+            let chars_count = remaining_text.chars().count();
+            if chars_count <= space_left {
+                current_wrapped_line.push(Span::styled(remaining_text.to_string(), Style::default().fg(fg).bg(bg)));
+                current_len += chars_count;
+                remaining_text = "";
+            } else {
+                let mut byte_idx = 0;
+                for (i, (b, _)) in remaining_text.char_indices().enumerate() {
+                    if i == space_left { byte_idx = b; break; }
+                }
+                if byte_idx == 0 { byte_idx = remaining_text.len(); }
+                let (chunk, rest) = remaining_text.split_at(byte_idx);
+                current_wrapped_line.push(Span::styled(chunk.to_string(), Style::default().fg(fg).bg(bg)));
+                messages.push(ListItem::new(Line::from(current_wrapped_line.clone())));
+                current_wrapped_line.clear();
+                current_len = 0;
+                remaining_text = rest;
+            }
+        }
+    }
+
+    if current_len > 0 {
+        if current_len < id {
+            current_wrapped_line.push(Span::styled(" ".repeat(id - current_len), Style::default().bg(bg)));
+        }
+        messages.push(ListItem::new(Line::from(current_wrapped_line)));
+    } else if line.is_empty() {
+        messages.push(ListItem::new(Line::from(vec![Span::styled(" ".repeat(id), Style::default().bg(bg))])));
+    }
+}
+
+/// Push one ``` … ``` fence line, padded to the full width so the block keeps
+/// its background.
+fn push_code_fence_line(messages: &mut Vec<ListItem<'static>>, line: &str, chat_inner_width: u16) {
+    let bg = Color::Rgb(30, 30, 40);
+    let id = chat_inner_width as usize;
+    let mut fence_spans = vec![Span::styled(line.to_string(), Style::default().fg(Color::DarkGray).bg(bg))];
+    let chars = line.chars().count();
+    if chars < id {
+        fence_spans.push(Span::styled(" ".repeat(id - chars), Style::default().bg(bg)));
+    }
+    messages.push(ListItem::new(Line::from(fence_spans)));
+}
+
 pub(crate) async fn run_app<B: Backend<Error = io::Error>>(terminal: &mut Terminal<B>, app: &mut App) -> io::Result<()> {
     let menu_titles = [" File ", " Edit ", " Providers ", " Tools ", " Search ", " Skills ", " Help "];
     
@@ -89,129 +240,7 @@ pub(crate) async fn run_app<B: Backend<Error = io::Error>>(terminal: &mut Termin
                 .split(screen_chunks[1]);
 
             let chat_inner_width = chat_chunks[0].width.saturating_sub(2);
-            let mut messages: Vec<ListItem> = Vec::new();
-            
-            let mut search_matches = Vec::new();
-            let query = app.active_search_query.clone().unwrap_or_default().to_lowercase();
-            let is_searching = !query.is_empty();
-            
-            for m in &app.chat_history {
-                let mut display_text = String::new();
-                let style;
-                
-                if m.role == "user" {
-                    style = Style::default().fg(Color::Yellow);
-                    display_text = format!("User: {}", m.content.as_deref().unwrap_or(""));
-                } else if m.role == "assistant" {
-                    style = Style::default().fg(Color::Green);
-                    if let Some(content) = &m.content {
-                        display_text = format!("Agent: {}", content);
-                    } else if let Some(calls) = &m.tool_calls {
-                        let names: Vec<String> = calls.iter().map(|c| c.function.name.clone()).collect();
-                        display_text = format!("Agent is executing tools: {}", names.join(", "));
-                    }
-                } else if m.role == "tool" {
-                    style = Style::default().fg(Color::DarkGray);
-                    display_text = format!(">> Tool Output [{}]:\n{}", m.name.as_deref().unwrap_or("unknown"), m.content.as_deref().unwrap_or(""));
-                } else {
-                    style = Style::default().fg(Color::DarkGray);
-                    display_text = format!("System: {}", m.content.as_deref().unwrap_or(""));
-                }
-                
-                let theme = &app.theme_set.themes["base16-ocean.dark"];
-                let mut in_code_block = false;
-                let mut current_language = "".to_string();
-                
-                // Wrap text lines
-                for line in display_text.lines() {
-                    let mut is_code_fence = false;
-                    if line.trim().starts_with("```") {
-                        in_code_block = !in_code_block;
-                        is_code_fence = true;
-                        if in_code_block {
-                            current_language = line.trim().trim_start_matches("```").trim().to_string();
-                        } else {
-                            current_language = "".to_string();
-                        }
-                    }
-
-                    if is_searching && line.to_lowercase().contains(&query) {
-                        let wrapped = textwrap::wrap(line, chat_inner_width as usize);
-                        for w in wrapped {
-                            messages.push(ListItem::new(w.into_owned()).style(Style::default().bg(Color::Yellow).fg(Color::Black).add_modifier(Modifier::BOLD)));
-                            search_matches.push(messages.len() - 1);
-                        }
-                    } else if in_code_block && !is_code_fence {
-                        let syntax = app.syntax_set.find_syntax_by_token(&current_language)
-                            .unwrap_or_else(|| app.syntax_set.find_syntax_plain_text());
-                        
-                        let mut h = HighlightLines::new(syntax, theme);
-                        let ranges: Vec<(SynStyle, &str)> = h.highlight_line(line, &app.syntax_set).unwrap_or_default();
-                        
-                        let mut current_wrapped_line: Vec<Span> = Vec::new();
-                        let mut current_len = 0;
-                        let bg = Color::Rgb(30, 30, 40); 
-                        
-                        for (s_style, text) in ranges {
-                            let fg = Color::Rgb(s_style.foreground.r, s_style.foreground.g, s_style.foreground.b);
-                            let mut remaining_text = text;
-                            
-                            while !remaining_text.is_empty() {
-                                let space_left = (chat_inner_width as usize).saturating_sub(current_len);
-                                if space_left == 0 {
-                                    messages.push(ListItem::new(Line::from(current_wrapped_line.clone())));
-                                    current_wrapped_line.clear();
-                                    current_len = 0;
-                                    continue;
-                                }
-                                
-                                let chars_count = remaining_text.chars().count();
-                                if chars_count <= space_left {
-                                    current_wrapped_line.push(Span::styled(remaining_text.to_string(), Style::default().fg(fg).bg(bg)));
-                                    current_len += chars_count;
-                                    remaining_text = "";
-                                } else {
-                                    let mut byte_idx = 0;
-                                    for (i, (b, _)) in remaining_text.char_indices().enumerate() {
-                                        if i == space_left { byte_idx = b; break; }
-                                    }
-                                    if byte_idx == 0 { byte_idx = remaining_text.len(); }
-                                    
-                                    let (chunk, rest) = remaining_text.split_at(byte_idx);
-                                    current_wrapped_line.push(Span::styled(chunk.to_string(), Style::default().fg(fg).bg(bg)));
-                                    
-                                    messages.push(ListItem::new(Line::from(current_wrapped_line.clone())));
-                                    current_wrapped_line.clear();
-                                    current_len = 0;
-                                    remaining_text = rest;
-                                }
-                            }
-                        }
-                        
-                        if current_len > 0 {
-                            if current_len < chat_inner_width as usize {
-                                current_wrapped_line.push(Span::styled(" ".repeat(chat_inner_width as usize - current_len), Style::default().bg(bg)));
-                            }
-                            messages.push(ListItem::new(Line::from(current_wrapped_line)));
-                        } else if line.is_empty() {
-                            messages.push(ListItem::new(Line::from(vec![Span::styled(" ".repeat(chat_inner_width as usize), Style::default().bg(bg))])));
-                        }
-                    } else if is_code_fence {
-                        let bg = Color::Rgb(30, 30, 40);
-                        let mut fence_spans = vec![Span::styled(line.to_string(), Style::default().fg(Color::DarkGray).bg(bg))];
-                        let chars = line.chars().count();
-                        if chars < chat_inner_width as usize {
-                            fence_spans.push(Span::styled(" ".repeat(chat_inner_width as usize - chars), Style::default().bg(bg)));
-                        }
-                        messages.push(ListItem::new(Line::from(fence_spans)));
-                    } else {
-                        let wrapped_lines = textwrap::wrap(line, chat_inner_width as usize);
-                        for w_line in wrapped_lines {
-                            messages.push(ListItem::new(Line::from(vec![Span::styled(w_line.into_owned(), style)])));
-                        }
-                    }
-                }
-            }
+            let (is_searching, messages, search_matches) = build_chat_messages(app, chat_inner_width);
             
             app.search_match_lines = search_matches;
             
