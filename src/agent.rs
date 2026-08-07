@@ -131,21 +131,37 @@ fn deactivate_skill_tool(
     format!("Skill '{}' is now DEACTIVATED and removed from context.", resolved)
 }
 
+pub(crate) struct AgentRequest {
+    pub(crate) history: Vec<ChatMessage>,
+    pub(crate) api_key: String,
+    pub(crate) tx: mpsc::UnboundedSender<ChatMessage>,
+    pub(crate) skills: Vec<Skill>,
+    pub(crate) action_rx: mpsc::UnboundedReceiver<bool>,
+    pub(crate) active_skills: Vec<String>,
+    pub(crate) shell_policy: ShellPolicy,
+    pub(crate) file_tracker: std::sync::Arc<std::sync::Mutex<FileTracker>>,
+    pub(crate) auto_approve_tools: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Zero for the interactive session, incremented for each dispatch hop.
+    pub(crate) depth: u8,
+}
+
 // Background task to talk to DeepSeek
 pub(crate) fn fetch_llm_response(
-    history: Vec<ChatMessage>, 
-    api_key: String, 
-    tx: mpsc::UnboundedSender<ChatMessage>, 
-    skills: Vec<Skill>, 
-    mut action_rx: mpsc::UnboundedReceiver<bool>, 
-    mut active_skills: Vec<String>, 
-    shell_policy: ShellPolicy,
-    file_tracker: std::sync::Arc<std::sync::Mutex<FileTracker>>,
-    auto_approve_tools: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    // 0 for the interactive session, +1 for each dispatch hop.
-    depth: u8
+    request: AgentRequest,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
     Box::pin(async move {
+    let AgentRequest {
+        history,
+        api_key,
+        tx,
+        skills,
+        mut action_rx,
+        mut active_skills,
+        shell_policy,
+        file_tracker,
+        auto_approve_tools,
+        depth,
+    } = request;
     // Named binding, not `let _ =`: this must live until the turn ends, because
     // dropping it is what unlocks the UI. See DoneOnDrop.
     let _done_guard = DoneOnDrop(tx.clone());
@@ -178,10 +194,10 @@ pub(crate) fn fetch_llm_response(
         }
         turns_taken += 1;
 
-        if let Some(sys) = current_history.first_mut() {
-            if sys.role == "system" {
-                *sys = sys_msg(get_skills_system_prompt(&skills, &active_skills));
-            }
+        if let Some(sys) = current_history.first_mut()
+            && sys.role == "system"
+        {
+            *sys = sys_msg(get_skills_system_prompt(&skills, &active_skills));
         }
 
         let req_body = ChatRequest {
@@ -200,8 +216,9 @@ pub(crate) fn fetch_llm_response(
         match res {
             Ok(response) => {
                 if response.status().is_success() {
-                    if let Ok(json) = response.json::<ChatResponse>().await {
-                        if let Some(choice) = json.choices.first() {
+                    if let Ok(json) = response.json::<ChatResponse>().await
+                        && let Some(choice) = json.choices.first()
+                    {
                             let msg = choice.message.clone();
                             let _ = tx.send(msg.clone());
                             current_history.push(msg.clone());
@@ -263,26 +280,27 @@ pub(crate) fn fetch_llm_response(
                                             tool_output = tool_search_files(&args);
                                         }
                                     } else if call.function.name == "run_command" {
-                                        if let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.function.arguments) {
-                                            if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
-                                                tool_output = run_command_tool(cmd, shell_policy, &auto_approve_tools, &mut action_rx, &tx).await;
-                                            }
+                                        if let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.function.arguments)
+                                            && let Some(cmd) = args.get("command").and_then(|v| v.as_str())
+                                        {
+                                            tool_output = run_command_tool(cmd, shell_policy, &auto_approve_tools, &mut action_rx, &tx).await;
                                         }
                                     } else if call.function.name == "activate_skill" {
-                                        if let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.function.arguments) {
-                                            if let Some(name) = args.get("skill_name").and_then(|v| v.as_str()) {
-                                                tool_output = activate_skill_tool(name, &skills, &mut active_skills, &tx);
-                                            }
+                                        if let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.function.arguments)
+                                            && let Some(name) = args.get("skill_name").and_then(|v| v.as_str())
+                                        {
+                                            tool_output = activate_skill_tool(name, &skills, &mut active_skills, &tx);
                                         }
                                     } else if call.function.name == "deactivate_skill" {
-                                        if let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.function.arguments) {
-                                            if let Some(name) = args.get("skill_name").and_then(|v| v.as_str()) {
-                                                tool_output = deactivate_skill_tool(name, &skills, &mut active_skills, &tx);
-                                            }
+                                        if let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.function.arguments)
+                                            && let Some(name) = args.get("skill_name").and_then(|v| v.as_str())
+                                        {
+                                            tool_output = deactivate_skill_tool(name, &skills, &mut active_skills, &tx);
                                         }
                                     } else if call.function.name == "dispatch_agents" {
-                                        if let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.function.arguments) {
-                                            if let Some(tasks) = args.get("tasks").and_then(|v| v.as_array()) {
+                                        if let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.function.arguments)
+                                            && let Some(tasks) = args.get("tasks").and_then(|v| v.as_array())
+                                        {
                                                 let mut futures = Vec::new();
 
                                                 // Fan-out ceiling. Extra tasks are refused and reported
@@ -328,7 +346,18 @@ pub(crate) fn fetch_llm_response(
                                                             // prompt a human. That is exactly why `shell`
                                                             // above is NoShell — see dispatched_agent_policy.
                                                             let agent = tokio::spawn(async move {
-                                                                fetch_llm_response(history, key, dummy_tx, skills_clone, dummy_action_rx, active_skills_clone, shell, ft, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)), child_depth).await;
+                                                                fetch_llm_response(AgentRequest {
+                                                                    history,
+                                                                    api_key: key,
+                                                                    tx: dummy_tx,
+                                                                    skills: skills_clone,
+                                                                    action_rx: dummy_action_rx,
+                                                                    active_skills: active_skills_clone,
+                                                                    shell_policy: shell,
+                                                                    file_tracker: ft,
+                                                                    auto_approve_tools: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                                                                    depth: child_depth,
+                                                                }).await;
                                                             });
 
                                                             let collect = async {
@@ -337,10 +366,10 @@ pub(crate) fn fetch_llm_response(
                                                                     if msg.role == "system" && msg.content.as_deref().is_some_and(is_done) {
                                                                         break;
                                                                     }
-                                                                    if msg.role == "assistant" {
-                                                                        if let Some(content) = msg.content {
-                                                                            result = content;
-                                                                        }
+                                                                    if msg.role == "assistant"
+                                                                        && let Some(content) = msg.content
+                                                                    {
+                                                                        result = content;
                                                                     }
                                                                 }
                                                                 result
@@ -373,7 +402,6 @@ pub(crate) fn fetch_llm_response(
                                                     }
                                                 }
                                                 tool_output = combined_output;
-                                            }
                                         }
                                     } else {
                                         tool_output = "Unknown tool".to_string();
@@ -410,7 +438,6 @@ pub(crate) fn fetch_llm_response(
                             }
                             // Normal response finish. DONE is sent by the drop guard.
                             return;
-                        }
                     }
                     let _ = tx.send(sys_msg("Error parsing JSON response".to_string()));
                 } else {

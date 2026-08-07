@@ -396,8 +396,8 @@ mod agent_containment_tests {
     /// session a human is watching.
     #[test]
     fn every_cost_factor_is_bounded() {
-        assert!(MAX_DISPATCH_DEPTH >= 1, "the session must be able to dispatch at all");
-        assert!(MAX_AGENTS_PER_DISPATCH > 0, "fan-out must be bounded above zero");
+        const { assert!(MAX_DISPATCH_DEPTH >= 1, "the session must be able to dispatch at all") };
+        const { assert!(MAX_AGENTS_PER_DISPATCH > 0, "fan-out must be bounded above zero") };
         assert!(max_turns(0) > 0 && max_turns(1) > 0, "both turn limits are real");
         assert!(
             max_turns(1) < max_turns(0),
@@ -414,7 +414,15 @@ mod agent_containment_tests {
     /// with content that would open a socket, and no agent tool can start it.
     #[test]
     fn agent_can_still_write_a_script_but_never_run_one() {
-        let dir = std::env::temp_dir().join("fugue_agent_chain_test");
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "fugue_agent_chain_test_{}_{}",
+            std::process::id(),
+            unique
+        ));
         let _ = std::fs::create_dir_all(&dir);
         let script = dir.join("written_by_agent.py");
 

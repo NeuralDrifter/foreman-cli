@@ -30,10 +30,23 @@ pub(crate) fn execute_menu_action(app: &mut App, menu_idx: usize, item_idx: usiz
             } else if item_idx == 2 { // Export
                 open_file_selector(app, true);
             } else if item_idx == 3 { // Quit
+                if app
+                    .project
+                    .editor
+                    .as_ref()
+                    .is_some_and(|document| document.is_dirty)
+                {
+                    app.popup = Some(PopupType::UnsavedEditorQuit);
+                    app.active_menu_index = None;
+                    return false;
+                }
                 return true; 
             }
         }
         3 => { // Tools
+            if item_idx == 1 {
+                app.project.toggle_visibility();
+            }
             let chosen = match item_idx {
                 3 => Some(ShellPolicy::Unrestricted),
                 4 => Some(ShellPolicy::NoShell),
@@ -67,24 +80,20 @@ pub(crate) fn execute_menu_action(app: &mut App, menu_idx: usize, item_idx: usiz
                 app.is_dirty = true;
             }
         }
-        2 => { // Providers
-            if item_idx == 0 { // DeepSeek
-                match fetch_deepseek_key() {
-                    Ok(key) => {
-                        let preview = format!("{}...", &key.chars().take(4).collect::<String>());
-                        app.chat_history.push(sys_msg(format!("Successfully loaded DeepSeek API Key from OS Keychain! ({})", preview)));
-                        app.deepseek_key = Some(key);
-                    }
-                    Err(e) => {
-                        app.chat_history.push(sys_msg(format!("Failed to load DeepSeek key: {}", e)));
-                    }
+        2 if item_idx == 0 => { // Providers -> DeepSeek
+            match fetch_deepseek_key() {
+                Ok(key) => {
+                    let preview = format!("{}...", &key.chars().take(4).collect::<String>());
+                    app.chat_history.push(sys_msg(format!("Successfully loaded DeepSeek API Key from OS Keychain! ({})", preview)));
+                    app.deepseek_key = Some(key);
+                }
+                Err(e) => {
+                    app.chat_history.push(sys_msg(format!("Failed to load DeepSeek key: {}", e)));
                 }
             }
         }
-        4 => { // Search
-            if item_idx == 0 { // Find in Chat...
-                app.popup = Some(PopupType::SearchPrompt { query: String::new() });
-            }
+        4 if item_idx == 0 => { // Search -> Find in Chat...
+            app.popup = Some(PopupType::SearchPrompt { query: String::new() });
         }
         5 => { // Skills
             if item_idx == 0 { // View

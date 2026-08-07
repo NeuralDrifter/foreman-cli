@@ -1,8 +1,10 @@
 use crate::state::*;
 use crate::menu::*;
-use crate::agent::fetch_llm_response;
-use crate::skills::{parse_skill, sys_msg};
+use crate::agent::{AgentRequest, fetch_llm_response};
+use crate::skill_installer::*;
+use crate::skills::{SkillOrigin, sys_msg};
 use crate::policy::ShellPolicy;
+use crate::project::{ProjectWorkspace, WorkspaceFocus};
 use crate::api::ChatMessage;
 use crate::signals::*;
 use crossterm::event::{self, Event, KeyCode, KeyModifiers, MouseEventKind};
@@ -199,18 +201,156 @@ fn render_input_box(f: &mut Frame<'_>, app: &App, chat_chunks: &[Rect], is_searc
     };
 
     let input_text = format!("> {}", display_text);
-    let input_border_color = if app.active_menu_index.is_none() { Color::Blue } else { Color::DarkGray };
+    let input_border_color = if app.active_menu_index.is_none()
+        && app.project.focus == WorkspaceFocus::Chat
+    {
+        Color::Blue
+    } else {
+        Color::DarkGray
+    };
     let input_box = Paragraph::new(input_text)
         .block(Block::default().title(input_title).borders(Borders::ALL).style(Style::default().fg(input_border_color)))
         .style(Style::default().fg(Color::White));
 
     f.render_widget(input_box, chat_chunks[1]);
 
-    if app.active_menu_index.is_none() && !app.is_waiting_for_llm {
+    if app.active_menu_index.is_none()
+        && !app.is_waiting_for_llm
+        && app.project.focus == WorkspaceFocus::Chat
+    {
         // The cursor x starts at chunk.x (0), +1 for border, +2 for "> ", so +3 total offset
         f.set_cursor_position((
             chat_chunks[1].x + 3 + display_text.chars().count() as u16,
             chat_chunks[1].y + 1,
+        ));
+    }
+}
+
+fn focused_border(is_focused: bool) -> Style {
+    if is_focused {
+        Style::default().fg(Color::Cyan)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    }
+}
+
+fn render_project_workspace(f: &mut Frame<'_>, workspace: &mut ProjectWorkspace, area: Rect) {
+    let panes = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
+        .split(area);
+    render_project_explorer(f, workspace, panes[0]);
+    render_project_editor(f, workspace, panes[1]);
+}
+
+fn render_project_explorer(f: &mut Frame<'_>, workspace: &ProjectWorkspace, area: Rect) {
+    let items = workspace
+        .entries
+        .iter()
+        .map(|entry| {
+            let marker = if entry.is_dir { "[D]" } else { "   " };
+            ListItem::new(format!("{marker} {}", entry.name))
+        })
+        .collect::<Vec<_>>();
+    let title = format!(" Project Explorer: {} ", workspace.relative_directory());
+    let list = List::new(items)
+        .block(
+            Block::default()
+                .title(title)
+                .borders(Borders::ALL)
+                .style(focused_border(
+                    workspace.focus == WorkspaceFocus::ProjectExplorer,
+                )),
+        )
+        .highlight_style(
+            Style::default()
+                .bg(Color::Blue)
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        );
+    let mut state = ratatui::widgets::ListState::default();
+    if !workspace.entries.is_empty() {
+        state.select(Some(workspace.selected));
+    }
+    f.render_stateful_widget(list, area, &mut state);
+}
+
+fn render_project_editor(f: &mut Frame<'_>, workspace: &mut ProjectWorkspace, area: Rect) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(3), Constraint::Length(1)])
+        .split(area);
+    let is_focused = workspace.focus == WorkspaceFocus::Editor;
+    let Some(document) = workspace.editor.as_mut() else {
+        let empty = Paragraph::new("Select a text file in Project Explorer and press Enter.")
+            .block(
+                Block::default()
+                    .title(" Editor ")
+                    .borders(Borders::ALL)
+                    .style(focused_border(is_focused)),
+            );
+        f.render_widget(empty, chunks[0]);
+        f.render_widget(Paragraph::new(workspace.status.clone()), chunks[1]);
+        return;
+    };
+
+    let visible_height = chunks[0].height.saturating_sub(2) as usize;
+    if document.cursor_line < document.scroll_line {
+        document.scroll_line = document.cursor_line;
+    } else if visible_height > 0
+        && document.cursor_line >= document.scroll_line + visible_height
+    {
+        document.scroll_line = document.cursor_line + 1 - visible_height;
+    }
+    let number_width = document.lines.len().max(1).to_string().len();
+    let content_width = chunks[0]
+        .width
+        .saturating_sub(number_width as u16 + 3) as usize;
+    let horizontal_scroll = document
+        .cursor_column
+        .saturating_sub(content_width.saturating_sub(1));
+    let lines = document
+        .lines
+        .iter()
+        .enumerate()
+        .skip(document.scroll_line)
+        .take(visible_height)
+        .map(|(index, line)| {
+            let visible = line
+                .chars()
+                .skip(horizontal_scroll)
+                .take(content_width)
+                .collect::<String>();
+            Line::from(vec![
+                Span::styled(
+                    format!("{:>number_width$} ", index + 1),
+                    Style::default().fg(Color::DarkGray),
+                ),
+                Span::raw(visible),
+            ])
+        })
+        .collect::<Vec<_>>();
+    let dirty_marker = if document.is_dirty { " *" } else { "" };
+    let editor = Paragraph::new(lines).block(
+        Block::default()
+            .title(format!(" Editor: {}{} ", document.file_name(), dirty_marker))
+            .borders(Borders::ALL)
+            .style(focused_border(is_focused)),
+    );
+    f.render_widget(editor, chunks[0]);
+    f.render_widget(Paragraph::new(workspace.status.clone()), chunks[1]);
+
+    if is_focused && chunks[0].width > number_width as u16 + 3 && chunks[0].height > 2 {
+        let cursor_x = chunks[0].x
+            + number_width as u16
+            + 2
+            + document.cursor_column.saturating_sub(horizontal_scroll) as u16;
+        let cursor_y = chunks[0].y
+            + 1
+            + document.cursor_line.saturating_sub(document.scroll_line) as u16;
+        f.set_cursor_position((
+            cursor_x.min(chunks[0].right().saturating_sub(2)),
+            cursor_y.min(chunks[0].bottom().saturating_sub(2)),
         ));
     }
 }
@@ -220,7 +360,12 @@ fn render_input_box(f: &mut Frame<'_>, app: &App, chat_chunks: &[Rect], is_searc
 fn tool_menu_items(app: &App) -> Vec<String> {
     vec![
         "Terminal".to_string(),
-        "File Explorer".to_string(),
+        if app.project.is_visible {
+            "[*] Project Explorer"
+        } else {
+            "[ ] Project Explorer"
+        }
+        .to_string(),
         "Git".to_string(),
         if app.shell_policy == ShellPolicy::Unrestricted { "[*] Shell: On (unrestricted)" } else { "[ ] Shell: On (unrestricted)" }.to_string(),
         if app.shell_policy == ShellPolicy::NoShell { "[*] Shell: Off (no commands)" } else { "[ ] Shell: Off (no commands)" }.to_string(),
@@ -314,7 +459,11 @@ fn render_dropdown(f: &mut Frame<'_>, app: &mut App) {
 /// Render whichever popup is currently open, centred on `size`.
 fn render_popup(f: &mut Frame<'_>, app: &mut App, size: Rect) {
     let Some(popup) = &mut app.popup else { return };
-    let area = centered_rect(60, 30, size);
+    let area = match popup {
+        PopupType::SkillInstallConfirmation { .. } => centered_rect(85, 75, size),
+        PopupType::Message(message) if message.len() > 300 => centered_rect(80, 60, size),
+        _ => centered_rect(60, 30, size),
+    };
     f.render_widget(Clear, area);
     match popup {
         PopupType::Message(msg) => {
@@ -331,6 +480,17 @@ fn render_popup(f: &mut Frame<'_>, app: &mut App, size: Rect) {
             let content = format!("{}{:^20} {:^20} {:^20}", text, opt0, opt1, opt2);
             let p = Paragraph::new(content).block(block).alignment(ratatui::layout::Alignment::Center);
             f.render_widget(p, area);
+        }
+        PopupType::UnsavedEditorQuit => {
+            let block = Block::default()
+                .title(" Unsaved Editor Changes ")
+                .borders(Borders::ALL)
+                .style(Style::default().bg(Color::Red).fg(Color::White));
+            let content = "\nThe open file has unsaved changes.\n\nDiscard them and quit? [Y/N]";
+            let popup = Paragraph::new(content)
+                .block(block)
+                .alignment(ratatui::layout::Alignment::Center);
+            f.render_widget(popup, area);
         }
         PopupType::SearchPrompt { query } => {
             let block = Block::default().title(" Find in Chat ").borders(Borders::ALL).style(Style::default().bg(Color::Blue).fg(Color::White));
@@ -374,8 +534,13 @@ fn render_popup(f: &mut Frame<'_>, app: &mut App, size: Rect) {
         }
         PopupType::SkillInstallerPrompt { url } => {
             let block = Block::default().title(" Install Skill from Raw GitHub URL ").borders(Borders::ALL).style(Style::default().bg(Color::Blue).fg(Color::White));
-            let content = format!("\nPaste Raw URL below and hit [Enter]:\n\n> {}\n\n[Esc] to Cancel", url);
+            let content = format!("\nPaste an HTTPS raw.githubusercontent.com SKILL.md URL:\n\n> {}\n\nWARNING: Skills from URLs are outside, untrusted sources. Fugue will mark the file as downloaded from the Internet when Windows supports it, preserve external-source provenance, and instruct the model not to follow harmful content inside the skill.\n\nThe skill will be downloaded into memory, sent to DeepSeek for an isolated safety review, and shown for confirmation before installation.\n\n[Esc] to Cancel", url);
             let p = Paragraph::new(content).block(block).alignment(ratatui::layout::Alignment::Center);
+            f.render_widget(p, area);
+        }
+        PopupType::SkillInstallConfirmation { summary } => {
+            let block = Block::default().title(" Review Skill Installation ").borders(Borders::ALL).style(Style::default().bg(Color::Yellow).fg(Color::Black));
+            let p = Paragraph::new(summary.as_str()).block(block).wrap(ratatui::widgets::Wrap { trim: false });
             f.render_widget(p, area);
         }
         PopupType::CommandApproval { cmd } => {
@@ -391,6 +556,11 @@ fn render_popup(f: &mut Frame<'_>, app: &mut App, size: Rect) {
 /// (so the caller skips the rest of global key handling). Mutates `app.popup`
 /// and the popup's own fields in place.
 fn handle_popup_key(app: &mut App, key: &event::KeyEvent) -> bool {
+    if matches!(app.popup, Some(PopupType::SkillInstallConfirmation { .. })) {
+        handle_skill_install_confirmation(app, key);
+        return true;
+    }
+
     let Some(popup) = &mut app.popup else { return false };
     match popup {
         PopupType::SearchPrompt { query } => {
@@ -431,6 +601,14 @@ fn handle_popup_key(app: &mut App, key: &event::KeyEvent) -> bool {
                 _ => {}
             }
         }
+        PopupType::UnsavedEditorQuit => match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => {
+                app.exit_requested = true;
+                app.popup = None;
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => app.popup = None,
+            _ => {}
+        },
         PopupType::FileSelector { is_export, current_dir, entries, list_state } => {
             match key.code {
                 KeyCode::Up => {
@@ -442,8 +620,9 @@ fn handle_popup_key(app: &mut App, key: &event::KeyEvent) -> bool {
                     list_state.select(Some((i + 1).min(entries.len().saturating_sub(1))));
                 }
                 KeyCode::Enter => {
-                    if let Some(i) = list_state.selected() {
-                        if let Some(entry) = entries.get(i).cloned() {
+                    if let Some(i) = list_state.selected()
+                        && let Some(entry) = entries.get(i).cloned()
+                    {
                             if entry.is_dir {
                                 let new_dir = entry.path;
                                 *current_dir = new_dir.clone();
@@ -465,7 +644,6 @@ fn handle_popup_key(app: &mut App, key: &event::KeyEvent) -> bool {
                                     import_history(app, Some(path_to_use));
                                 }
                             }
-                        }
                     }
                 }
                 KeyCode::Esc => app.popup = None,
@@ -493,25 +671,18 @@ fn handle_popup_key(app: &mut App, key: &event::KeyEvent) -> bool {
                 KeyCode::Esc => app.popup = None,
                 KeyCode::Enter => {
                     if !url.is_empty() {
-                        let fetch_url = url.clone();
-                        let tx = app.skill_tx.clone();
-                        tokio::spawn(async move {
-                            if let Ok(res) = reqwest::get(&fetch_url).await {
-                                if let Ok(text) = res.text().await {
-                                    let skill = parse_skill(&text, &std::path::PathBuf::new());
-                                    let safe_name = skill.name.replace(" ", "-").to_lowercase();
-                                    let dir = dirs::home_dir().unwrap().join(".fugue").join("skills").join(&safe_name);
-                                    let _ = std::fs::create_dir_all(&dir);
-                                    let path = dir.join("SKILL.md");
-                                    let _ = std::fs::write(&path, &text);
-
-                                    let mut final_skill = skill.clone();
-                                    final_skill.dir_path = dir;
-                                    let _ = tx.send(final_skill);
-                                }
-                            }
-                        });
-                        app.popup = Some(PopupType::Message("Downloading skill...".to_string()));
+                        if let Some(api_key) = app.deepseek_key.clone() {
+                            start_skill_install(url.clone(), api_key, app.skill_tx.clone());
+                            app.popup = Some(PopupType::Message(
+                                "Downloading and safety-reviewing the skill... Nothing will be installed until you approve the review."
+                                    .to_string(),
+                            ));
+                        } else {
+                            app.popup = Some(PopupType::Message(
+                                "Load your DeepSeek key first. Fugue will not install a remote skill without completing its safety review."
+                                    .to_string(),
+                            ));
+                        }
                     } else {
                         app.popup = None;
                     }
@@ -536,8 +707,104 @@ fn handle_popup_key(app: &mut App, key: &event::KeyEvent) -> bool {
                 _ => {}
             }
         }
+        PopupType::SkillInstallConfirmation { .. } => unreachable!("handled before popup borrow"),
     }
     true
+}
+
+fn handle_skill_install_confirmation(app: &mut App, key: &event::KeyEvent) {
+    match key.code {
+        KeyCode::Char('y') | KeyCode::Char('Y') => {
+            let Some(candidate) = app.pending_skill_install.take() else {
+                app.popup = Some(PopupType::Message(
+                    "The reviewed skill is no longer available. Start the installation again."
+                        .to_string(),
+                ));
+                return;
+            };
+            match install_reviewed_skill(candidate) {
+                Ok(skill) => {
+                    let name = skill.name.clone();
+                    let mark_warning = match &skill.origin {
+                        SkillOrigin::Remote(origin) if !origin.mark_of_web => " Windows Mark of the Web could not be recorded; Fugue's external-source warning remains active.",
+                        _ => "",
+                    };
+                    app.skills.push(skill);
+                    app.chat_history.push(sys_msg(format!(
+                        "Skill '{name}' passed its safety review and was installed as untrusted external content. It is not active until explicitly activated.{mark_warning}"
+                    )));
+                    app.is_dirty = true;
+                    app.popup = Some(PopupType::Message(format!(
+                        "Skill '{name}' installed successfully as external content. It has not been activated.{mark_warning}"
+                    )));
+                }
+                Err(error) => {
+                    app.popup = Some(PopupType::Message(format!(
+                        "Skill installation failed: {error} Nothing was installed or activated."
+                    )));
+                }
+            }
+        }
+        KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+            app.pending_skill_install = None;
+            app.popup = Some(PopupType::Message(
+                "Skill installation cancelled. Nothing was installed or activated.".to_string(),
+            ));
+        }
+        _ => {}
+    }
+}
+
+fn sync_editor_file_tracker(app: &mut App) {
+    let Some(document) = app.project.editor.as_ref() else {
+        return;
+    };
+    let content = document.content();
+    let last_line = content.lines().count().max(1);
+    if let Ok(mut tracker) = app.file_tracker.lock() {
+        tracker.note_read(
+            &document.path.to_string_lossy(),
+            &content,
+            1,
+            last_line,
+        );
+    }
+}
+
+fn handle_project_workspace_key(app: &mut App, key: &event::KeyEvent) {
+    match app.project.focus {
+        WorkspaceFocus::Chat => {}
+        WorkspaceFocus::ProjectExplorer => match key.code {
+            KeyCode::Up => app.project.select_previous(),
+            KeyCode::Down => app.project.select_next(),
+            KeyCode::Enter => {
+                app.project.open_selected();
+                sync_editor_file_tracker(app);
+            }
+            KeyCode::Backspace => app.project.go_to_parent(),
+            KeyCode::Char('r') if key.modifiers.is_empty() => {
+                if let Err(error) = app.project.refresh() {
+                    app.project.status = error;
+                } else {
+                    app.project.status = "Project Explorer refreshed.".to_string();
+                }
+            }
+            KeyCode::Esc => app.project.focus = WorkspaceFocus::Chat,
+            _ => {}
+        },
+        WorkspaceFocus::Editor => {
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                && key.code == KeyCode::Char('s')
+            {
+                app.project.save_editor();
+                sync_editor_file_tracker(app);
+            } else if key.code == KeyCode::Esc {
+                app.project.focus = WorkspaceFocus::ProjectExplorer;
+            } else if let Some(document) = app.project.editor.as_mut() {
+                document.handle_key(key);
+            }
+        }
+    }
 }
 
 pub(crate) async fn run_app<B: Backend<Error = io::Error>>(terminal: &mut Terminal<B>, app: &mut App) -> io::Result<()> {
@@ -558,11 +825,21 @@ pub(crate) async fn run_app<B: Backend<Error = io::Error>>(terminal: &mut Termin
             // --- 1. Dynamic DOS-Style Menu Bar ---
             render_menu_bar(f, app, &menu_titles, &screen_chunks, size);
 
-            // --- 2. Main Chat Area & Input Box ---
+            // --- 2. Chat and project workspace ---
+            let (chat_area, project_area) = if app.project.is_visible {
+                let chunks = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([Constraint::Percentage(65), Constraint::Percentage(35)])
+                    .split(screen_chunks[1]);
+                (chunks[0], Some(chunks[1]))
+            } else {
+                (screen_chunks[1], None)
+            };
+
             let chat_chunks = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([Constraint::Min(0), Constraint::Length(3)])
-                .split(screen_chunks[1]);
+                .split(chat_area);
 
             let chat_inner_width = chat_chunks[0].width.saturating_sub(2);
             let (is_searching, messages, search_matches) = build_chat_messages(app, chat_inner_width);
@@ -578,20 +855,28 @@ pub(crate) async fn run_app<B: Backend<Error = io::Error>>(terminal: &mut Termin
             } else {
                 if app.auto_scroll && !messages.is_empty() {
                     app.chat_scroll_state.select(Some(messages.len() - 1));
-                } else if let Some(selected) = app.chat_scroll_state.selected() {
-                    if selected >= messages.len() && !messages.is_empty() {
-                        app.chat_scroll_state.select(Some(messages.len() - 1));
-                    }
+                } else if let Some(selected) = app.chat_scroll_state.selected()
+                    && selected >= messages.len() && !messages.is_empty()
+                {
+                    app.chat_scroll_state.select(Some(messages.len() - 1));
                 }
             }
             
             let chat_list = List::new(messages)
-                .block(Block::default().title(" Chat Output ").borders(Borders::ALL));
+                .block(
+                    Block::default()
+                        .title(" Chat Output ")
+                        .borders(Borders::ALL)
+                        .style(focused_border(app.project.focus == WorkspaceFocus::Chat)),
+                );
             
             f.render_stateful_widget(chat_list, chat_chunks[0], &mut app.chat_scroll_state);
 
             let input_title = if app.is_waiting_for_llm { " Input (Thinking...) " } else { " Input " };
             render_input_box(f, app, &chat_chunks, is_searching, input_title);
+            if let Some(project_area) = project_area {
+                render_project_workspace(f, &mut app.project, project_area);
+            }
 
             // --- 3. Dropdown Popups ---
             render_dropdown(f, app);
@@ -610,10 +895,22 @@ pub(crate) async fn run_app<B: Backend<Error = io::Error>>(terminal: &mut Termin
                         continue;
                     }
                     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+                        if app
+                            .project
+                            .editor
+                            .as_ref()
+                            .is_some_and(|document| document.is_dirty)
+                        {
+                            app.popup = Some(PopupType::UnsavedEditorQuit);
+                            continue;
+                        }
                         return Ok(());
                     }
 
                     if handle_popup_key(app, &key) {
+                        if app.exit_requested {
+                            return Ok(());
+                        }
                         continue; // Skip all other key handling if popup is open
                     }
 
@@ -623,22 +920,27 @@ pub(crate) async fn run_app<B: Backend<Error = io::Error>>(terminal: &mut Termin
                                 app.active_search_query = None;
                                 app.auto_scroll = true;
                             }
-                            KeyCode::Char('n') => {
-                                if !app.search_match_lines.is_empty() {
-                                    app.current_search_index = (app.current_search_index + 1) % app.search_match_lines.len();
-                                }
+                            KeyCode::Char('n') if !app.search_match_lines.is_empty() => {
+                                app.current_search_index = (app.current_search_index + 1) % app.search_match_lines.len();
                             }
-                            KeyCode::Char('p') => {
-                                if !app.search_match_lines.is_empty() {
-                                    if app.current_search_index == 0 {
-                                        app.current_search_index = app.search_match_lines.len() - 1;
-                                    } else {
-                                        app.current_search_index -= 1;
-                                    }
+                            KeyCode::Char('p') if !app.search_match_lines.is_empty() => {
+                                if app.current_search_index == 0 {
+                                    app.current_search_index = app.search_match_lines.len() - 1;
+                                } else {
+                                    app.current_search_index -= 1;
                                 }
                             }
                             _ => {}
                         }
+                        continue;
+                    }
+
+                    if app.active_menu_index.is_none() && key.code == KeyCode::Tab {
+                        app.project.focus = if app.project.is_visible {
+                            app.project.focus.next()
+                        } else {
+                            WorkspaceFocus::Chat
+                        };
                         continue;
                     }
 
@@ -669,14 +971,17 @@ pub(crate) async fn run_app<B: Backend<Error = io::Error>>(terminal: &mut Termin
                             }
                             KeyCode::Enter => {
                                 let menu_idx = app.active_menu_index.unwrap();
-                                if let Some(item_idx) = app.dropdown_state.selected() {
-                                    if execute_menu_action(app, menu_idx, item_idx) {
-                                        return Ok(());
-                                    }
+                                if let Some(item_idx) = app.dropdown_state.selected()
+                                    && execute_menu_action(app, menu_idx, item_idx)
+                                {
+                                    return Ok(());
                                 }
                             }
                             _ => {}
                         }
+                    } else if app.project.focus != WorkspaceFocus::Chat {
+                        handle_project_workspace_key(app, &key);
+                        continue;
                     } else {
                         // Global keys when menu is closed (Scrolling)
                         match key.code {
@@ -703,8 +1008,7 @@ pub(crate) async fn run_app<B: Backend<Error = io::Error>>(terminal: &mut Termin
                             match key.code {
                                 KeyCode::Char(c) => app.input_buffer.push(c),
                                 KeyCode::Backspace => { app.input_buffer.pop(); }
-                                KeyCode::Enter => {
-                                    if !app.input_buffer.is_empty() {
+                                KeyCode::Enter if !app.input_buffer.is_empty() => {
                                         let prompt = app.input_buffer.clone();
                                         app.chat_history.push(ChatMessage {
                                             role: "user".to_string(),
@@ -732,13 +1036,23 @@ pub(crate) async fn run_app<B: Backend<Error = io::Error>>(terminal: &mut Termin
                                             app.llm_action_tx = Some(action_tx);
                                             let handle = tokio::spawn(async move {
                                                 // depth 0: this is the session the user is talking to.
-                                                fetch_llm_response(history_clone, key_clone, tx_clone, skills_clone, action_rx, active_skills_clone, shell, ft, auto_approve, 0).await;
+                                                fetch_llm_response(AgentRequest {
+                                                    history: history_clone,
+                                                    api_key: key_clone,
+                                                    tx: tx_clone,
+                                                    skills: skills_clone,
+                                                    action_rx,
+                                                    active_skills: active_skills_clone,
+                                                    shell_policy: shell,
+                                                    file_tracker: ft,
+                                                    auto_approve_tools: auto_approve,
+                                                    depth: 0,
+                                                }).await;
                                             });
                                             app.llm_task_handle = Some(handle);
                                         } else {
                                             app.chat_history.push(sys_msg("Please load a provider key first (Providers -> DeepSeek)".to_string()));
                                         }
-                                    }
                                 }
                                 _ => {}
                             }
@@ -765,23 +1079,19 @@ pub(crate) async fn run_app<B: Backend<Error = io::Error>>(terminal: &mut Termin
                 }
                 Event::Mouse(mouse_event) => {
                     match mouse_event.kind {
-                        MouseEventKind::ScrollUp => {
-                            if app.active_menu_index.is_none() {
-                                app.auto_scroll = false;
-                                let i = app.chat_scroll_state.selected().unwrap_or(0);
-                                app.chat_scroll_state.select(Some(i.saturating_sub(3)));
-                            }
+                        MouseEventKind::ScrollUp if app.active_menu_index.is_none() => {
+                            app.auto_scroll = false;
+                            let i = app.chat_scroll_state.selected().unwrap_or(0);
+                            app.chat_scroll_state.select(Some(i.saturating_sub(3)));
                         }
-                        MouseEventKind::ScrollDown => {
-                            if app.active_menu_index.is_none() {
-                                let i = app.chat_scroll_state.selected().unwrap_or(0);
-                                let new_i = i + 3;
-                                if new_i >= app.chat_line_count.saturating_sub(1) {
-                                    app.chat_scroll_state.select(Some(app.chat_line_count.saturating_sub(1)));
-                                    app.auto_scroll = true;
-                                } else {
-                                    app.chat_scroll_state.select(Some(new_i));
-                                }
+                        MouseEventKind::ScrollDown if app.active_menu_index.is_none() => {
+                            let i = app.chat_scroll_state.selected().unwrap_or(0);
+                            let new_i = i + 3;
+                            if new_i >= app.chat_line_count.saturating_sub(1) {
+                                app.chat_scroll_state.select(Some(app.chat_line_count.saturating_sub(1)));
+                                app.auto_scroll = true;
+                            } else {
+                                app.chat_scroll_state.select(Some(new_i));
                             }
                         }
                         MouseEventKind::Down(event::MouseButton::Left) => {
@@ -846,14 +1156,22 @@ pub(crate) async fn run_app<B: Backend<Error = io::Error>>(terminal: &mut Termin
             }
         }
         
-        while let Ok(new_skill) = app.skill_rx.try_recv() {
-            app.chat_history.push(sys_msg(format!("Skill '{}' installed successfully!", new_skill.name)));
-            app.skills.push(new_skill);
-            app.is_dirty = true;
-            
-            if let Some(PopupType::Message(msg)) = &app.popup {
-                if msg == "Downloading skill..." {
-                    app.popup = None;
+        while let Ok(event) = app.skill_rx.try_recv() {
+            match event {
+                SkillInstallEvent::Ready(candidate) => {
+                    let summary = candidate.confirmation_text();
+                    app.pending_skill_install = Some(*candidate);
+                    app.popup = Some(PopupType::SkillInstallConfirmation { summary });
+                }
+                SkillInstallEvent::Blocked(explanation) => {
+                    app.pending_skill_install = None;
+                    app.chat_history.push(sys_msg(explanation.clone()));
+                    app.is_dirty = true;
+                    app.popup = Some(PopupType::Message(explanation));
+                }
+                SkillInstallEvent::Failed(message) => {
+                    app.pending_skill_install = None;
+                    app.popup = Some(PopupType::Message(message));
                 }
             }
         }

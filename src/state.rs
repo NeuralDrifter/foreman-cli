@@ -1,7 +1,9 @@
 use crate::api::*;
 use crate::skills::*;
+use crate::skill_installer::*;
 use crate::policy::*;
 use crate::file_tools::*;
+use crate::project::ProjectWorkspace;
 use ratatui::layout::Rect;
 use ratatui::widgets::ListState;
 use syntect::highlighting::ThemeSet;
@@ -18,6 +20,7 @@ pub(crate) struct FileEntry {
 
 pub(crate) enum PopupType {
     ImportWarning { selected: usize }, // 0: Import, 1: Export/Import, 2: Cancel
+    UnsavedEditorQuit,
     Message(String),
     SearchPrompt { query: String },
     FileSelector {
@@ -28,6 +31,7 @@ pub(crate) enum PopupType {
     },
     SkillViewer { list_state: ListState },
     SkillInstallerPrompt { url: String },
+    SkillInstallConfirmation { summary: String },
     CommandApproval { cmd: String },
 }
 
@@ -40,6 +44,7 @@ pub(crate) struct App {
     pub(crate) is_dirty: bool,
     pub(crate) popup: Option<PopupType>,
     pub(crate) input_buffer: String,
+    pub(crate) project: ProjectWorkspace,
     pub(crate) is_waiting_for_llm: bool,
     
     // Menu Bar State
@@ -64,8 +69,9 @@ pub(crate) struct App {
     
     // Skills
     pub(crate) skills: Vec<Skill>,
-    pub(crate) skill_tx: mpsc::UnboundedSender<Skill>,
-    pub(crate) skill_rx: mpsc::UnboundedReceiver<Skill>,
+    pub(crate) skill_tx: mpsc::UnboundedSender<SkillInstallEvent>,
+    pub(crate) skill_rx: mpsc::UnboundedReceiver<SkillInstallEvent>,
+    pub(crate) pending_skill_install: Option<PendingSkillInstall>,
     pub(crate) llm_action_tx: Option<mpsc::UnboundedSender<bool>>,
     pub(crate) active_skills: Vec<String>,
     pub(crate) shell_policy: ShellPolicy,
@@ -77,4 +83,5 @@ pub(crate) struct App {
     // Abort State
     pub(crate) llm_task_handle: Option<tokio::task::JoinHandle<()>>,
     pub(crate) last_escape_time: Option<std::time::Instant>,
+    pub(crate) exit_requested: bool,
 }

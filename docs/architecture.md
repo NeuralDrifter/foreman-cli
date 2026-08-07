@@ -28,6 +28,8 @@ something from below, import it; never make a leaf import one of its dependents.
 | `api.rs`      | DeepSeek/OpenAI wire types (ChatRequest/Message/Tool/...) |
 | `policy.rs`   | ShellPolicy, runaway-cost limits, dispatched-agent policy |
 | `skills.rs`   | Skill struct, parse/load/resolve, system-prompt gen, sys_msg |
+| `skill_installer.rs` | Confined remote download, isolated LLM safety review, pending-install validation, create-new persistence |
+| `project.rs` | Project-root-confined explorer and UTF-8 text-editor state, navigation, editing, and saving |
 | `file_tools.rs`| EVERY file tool (`tool_*`), FileTracker edit-safety protocol, the mutating-tool set, tool dispatch + approval summaries |
 | `tools.rs`    | `get_tools` — the LLM-facing tool schema surface |
 | `signals.rs`  | The agent<->UI out-of-band signal protocol (DONE, PERMISSION_REQUEST, ...) |
@@ -48,6 +50,17 @@ something from below, import it; never make a leaf import one of its dependents.
   a drift in one silently breaks the other, and the characterization test in
   agent.rs pins the wire format.
 
+## Remote skill boundary
+
+Remote skill content remains untrusted until installation completes.
+`skill_installer.rs` owns URL allowlisting, download limits, metadata checks,
+the tool-free guardrail call, destination confinement, and create-new writes.
+The UI may approve a reviewed pending value, but must never download or write
+remote skill content directly. URL installs retain a bounded provenance sidecar
+and, on Windows filesystems that support it, a `Zone.Identifier` Mark of the
+Web. Model prompts continue to label the body as untrusted external content and
+refuse to load it if its SHA-256 no longer matches the reviewed download.
+
 ## Verification
 
-- Build: `cargo build`   Test: `cargo test` (59 tests, all pass, zero warnings).
+- Build: `cargo build`   Test: `cargo test`.

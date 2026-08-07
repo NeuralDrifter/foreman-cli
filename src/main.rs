@@ -21,11 +21,16 @@ use api::*;
 mod skills;
 use skills::*;
 
+mod skill_installer;
+
 mod policy;
 use policy::*;
 
 mod file_tools;
 use file_tools::*;
+
+mod project;
+use project::*;
 
 mod tools;
 
@@ -75,6 +80,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let skills = load_skills();
     let (skill_tx, skill_rx) = mpsc::unbounded_channel();
+    let project = ProjectWorkspace::open(std::env::current_dir()?).map_err(io::Error::other)?;
 
     let mut app = App {
         chat_history,
@@ -84,6 +90,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         is_dirty: false,
         popup: None,
         input_buffer: String::new(),
+        project,
         is_waiting_for_llm: false,
         active_menu_index: None,
         dropdown_state,
@@ -98,6 +105,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         skills,
         skill_tx,
         skill_rx,
+        pending_skill_install: None,
         llm_action_tx: None,
         active_skills: Vec::new(),
         shell_policy: ShellPolicy::Unrestricted,
@@ -105,6 +113,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         file_tracker: std::sync::Arc::new(std::sync::Mutex::new(FileTracker::default())),
         llm_task_handle: None,
         last_escape_time: None,
+        exit_requested: false,
     };
 
     let res = run_app(&mut terminal, &mut app).await;
