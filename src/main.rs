@@ -32,6 +32,12 @@ use file_tools::*;
 mod project;
 use project::*;
 
+mod workspace_recovery;
+
+mod change_review;
+
+mod language_service;
+
 mod tools;
 
 mod agent;
@@ -80,7 +86,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let skills = load_skills();
     let (skill_tx, skill_rx) = mpsc::unbounded_channel();
-    let project = ProjectWorkspace::open(std::env::current_dir()?).map_err(io::Error::other)?;
+    let mut project = ProjectWorkspace::open(std::env::current_dir()?).map_err(io::Error::other)?;
+    if let Err(error) = workspace_recovery::load(&mut project) {
+        project.status = error;
+    }
+    let language_service = language_service::LanguageService::start(&project.root);
 
     let mut app = App {
         chat_history,
@@ -91,6 +101,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         popup: None,
         input_buffer: String::new(),
         project,
+        change_review: change_review::ChangeReview::default(),
+        language_service,
+        completions: language_service::CompletionMenu::default(),
+        diagnostics: std::collections::HashMap::new(),
+        editor_search_query: String::new(),
         is_waiting_for_llm: false,
         active_menu_index: None,
         dropdown_state,

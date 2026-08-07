@@ -4,6 +4,8 @@ use crate::skill_installer::*;
 use crate::policy::*;
 use crate::file_tools::*;
 use crate::project::ProjectWorkspace;
+use crate::change_review::ChangeReview;
+use crate::language_service::{CompletionMenu, Diagnostic, LanguageService};
 use ratatui::layout::Rect;
 use ratatui::widgets::ListState;
 use syntect::highlighting::ThemeSet;
@@ -21,6 +23,12 @@ pub(crate) struct FileEntry {
 pub(crate) enum PopupType {
     ImportWarning { selected: usize }, // 0: Import, 1: Export/Import, 2: Cancel
     UnsavedEditorQuit,
+    UnsavedTabClose,
+    EditorFind { query: String, reverse: bool },
+    EditorReplace { query: String, replacement: String, editing_replacement: bool },
+    NewProjectFile { name: String },
+    RenameProjectEntry { name: String },
+    RevertProjectChange,
     Message(String),
     SearchPrompt { query: String },
     FileSelector {
@@ -45,6 +53,11 @@ pub(crate) struct App {
     pub(crate) popup: Option<PopupType>,
     pub(crate) input_buffer: String,
     pub(crate) project: ProjectWorkspace,
+    pub(crate) change_review: ChangeReview,
+    pub(crate) language_service: LanguageService,
+    pub(crate) completions: CompletionMenu,
+    pub(crate) diagnostics: std::collections::HashMap<std::path::PathBuf, Vec<Diagnostic>>,
+    pub(crate) editor_search_query: String,
     pub(crate) is_waiting_for_llm: bool,
     
     // Menu Bar State

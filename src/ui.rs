@@ -5,6 +5,8 @@ use crate::skill_installer::*;
 use crate::skills::{SkillOrigin, sys_msg};
 use crate::policy::ShellPolicy;
 use crate::project::{ProjectWorkspace, WorkspaceFocus};
+use crate::change_review::ChangeReview;
+use crate::language_service::{CompletionMenu, LanguageEvent, local_completions};
 use crate::api::ChatMessage;
 use crate::signals::*;
 use crossterm::event::{self, Event, KeyCode, KeyModifiers, MouseEventKind};
@@ -21,6 +23,13 @@ use syntect::easy::HighlightLines;
 use syntect::highlighting::Style as SynStyle;
 use tokio::sync::mpsc;
 
+struct CodeTheme<'a> {
+    syntax_set: &'a syntect::parsing::SyntaxSet,
+    theme: &'a syntect::highlighting::Theme,
+}
+
+const CODE_TAB_WIDTH: usize = 4;
+
 /// Render the chat history as a horizontal list of terminal lines, each wrapped
 /// to `chat_inner_width`. Also returns a flag saying whether a search is active
 /// and the index into the list of every line matching that search, so the caller
@@ -35,18 +44,24 @@ fn build_chat_messages(app: &App, chat_inner_width: u16) -> (bool, Vec<ListItem<
     for m in &app.chat_history {
         let (display_text, style) = message_display(m);
         let mut in_code_block = false;
-        let mut current_language = String::new();
+        let mut code_highlighter = None;
 
         for line in display_text.lines() {
-            let mut is_code_fence = false;
             if line.trim().starts_with("```") {
-                in_code_block = !in_code_block;
-                is_code_fence = true;
-                current_language = if in_code_block {
-                    line.trim().trim_start_matches("```").trim().to_string()
+                if in_code_block {
+                    in_code_block = false;
+                    code_highlighter = None;
                 } else {
-                    String::new()
-                };
+                    in_code_block = true;
+                    let language = line.trim().trim_start_matches("```").trim();
+                    let syntax = app
+                        .syntax_set
+                        .find_syntax_by_token(language)
+                        .unwrap_or_else(|| app.syntax_set.find_syntax_plain_text());
+                    code_highlighter = Some(HighlightLines::new(syntax, theme));
+                }
+                push_code_fence_line(&mut messages, line, chat_inner_width);
+                continue;
             }
 
             if is_searching && line.to_lowercase().contains(&query) {
@@ -55,10 +70,14 @@ fn build_chat_messages(app: &App, chat_inner_width: u16) -> (bool, Vec<ListItem<
                     messages.push(ListItem::new(w.into_owned()).style(Style::default().bg(Color::Yellow).fg(Color::Black).add_modifier(Modifier::BOLD)));
                     search_matches.push(messages.len() - 1);
                 }
-            } else if in_code_block && !is_code_fence {
-                push_highlighted_code_line(&mut messages, app, theme, line, &current_language, chat_inner_width);
-            } else if is_code_fence {
-                push_code_fence_line(&mut messages, line, chat_inner_width);
+            } else if let Some(highlighter) = code_highlighter.as_mut() {
+                push_highlighted_code_line(
+                    &mut messages,
+                    highlighter,
+                    &app.syntax_set,
+                    line,
+                    chat_inner_width,
+                );
             } else {
                 let wrapped_lines = textwrap::wrap(line, chat_inner_width as usize);
                 for w_line in wrapped_lines {
@@ -73,10 +92,16 @@ fn build_chat_messages(app: &App, chat_inner_width: u16) -> (bool, Vec<ListItem<
 /// The styled chat-line prefix + body for one history message.
 fn message_display(m: &ChatMessage) -> (String, Style) {
     if m.role == "user" {
-        (format!("User: {}", m.content.as_deref().unwrap_or("")), Style::default().fg(Color::Yellow))
+        (
+            prefixed_content("User", m.content.as_deref().unwrap_or("")),
+            Style::default().fg(Color::Yellow),
+        )
     } else if m.role == "assistant" {
         if let Some(content) = &m.content {
-            (format!("Agent: {}", content), Style::default().fg(Color::Green))
+            (
+                prefixed_content("Agent", content),
+                Style::default().fg(Color::Green),
+            )
         } else if let Some(calls) = &m.tool_calls {
             let names: Vec<String> = calls.iter().map(|c| c.function.name.clone()).collect();
             (format!("Agent is executing tools: {}", names.join(", ")), Style::default().fg(Color::Green))
@@ -93,30 +118,35 @@ fn message_display(m: &ChatMessage) -> (String, Style) {
     }
 }
 
+fn prefixed_content(label: &str, content: &str) -> String {
+    if content.contains("```") {
+        format!("{label}:\n{content}")
+    } else {
+        format!("{label}: {content}")
+    }
+}
+
 /// Syntax-highlight one plain-text line (not a fence) inside a code block and
 /// push it to `messages`, wrapped to `chat_inner_width`.
 fn push_highlighted_code_line(
     messages: &mut Vec<ListItem<'static>>,
-    app: &App,
-    theme: &syntect::highlighting::Theme,
+    highlighter: &mut HighlightLines<'_>,
+    syntax_set: &syntect::parsing::SyntaxSet,
     line: &str,
-    current_language: &str,
     chat_inner_width: u16,
 ) {
     let id = chat_inner_width as usize;
-    let syntax = app
-        .syntax_set
-        .find_syntax_by_token(current_language)
-        .unwrap_or_else(|| app.syntax_set.find_syntax_plain_text());
-    let mut h = HighlightLines::new(syntax, theme);
-    let ranges: Vec<(SynStyle, &str)> = h.highlight_line(line, &app.syntax_set).unwrap_or_default();
+    let expanded_line = expand_tabs(line, CODE_TAB_WIDTH);
+    let ranges: Vec<(SynStyle, &str)> = highlighter
+        .highlight_line(&expanded_line, syntax_set)
+        .unwrap_or_default();
     let bg = Color::Rgb(30, 30, 40);
 
     let mut current_wrapped_line: Vec<Span> = Vec::new();
     let mut current_len = 0;
 
     for (s_style, text) in ranges {
-        let fg = Color::Rgb(s_style.foreground.r, s_style.foreground.g, s_style.foreground.b);
+        let syntax_style = terminal_syntax_style(s_style).bg(bg);
         let mut remaining_text = text;
 
         while !remaining_text.is_empty() {
@@ -130,7 +160,10 @@ fn push_highlighted_code_line(
 
             let chars_count = remaining_text.chars().count();
             if chars_count <= space_left {
-                current_wrapped_line.push(Span::styled(remaining_text.to_string(), Style::default().fg(fg).bg(bg)));
+                current_wrapped_line.push(Span::styled(
+                    remaining_text.to_string(),
+                    syntax_style,
+                ));
                 current_len += chars_count;
                 remaining_text = "";
             } else {
@@ -140,7 +173,7 @@ fn push_highlighted_code_line(
                 }
                 if byte_idx == 0 { byte_idx = remaining_text.len(); }
                 let (chunk, rest) = remaining_text.split_at(byte_idx);
-                current_wrapped_line.push(Span::styled(chunk.to_string(), Style::default().fg(fg).bg(bg)));
+                current_wrapped_line.push(Span::styled(chunk.to_string(), syntax_style));
                 messages.push(ListItem::new(Line::from(current_wrapped_line.clone())));
                 current_wrapped_line.clear();
                 current_len = 0;
@@ -234,13 +267,112 @@ fn focused_border(is_focused: bool) -> Style {
     }
 }
 
-fn render_project_workspace(f: &mut Frame<'_>, workspace: &mut ProjectWorkspace, area: Rect) {
+fn render_project_workspace(
+    f: &mut Frame<'_>,
+    workspace: &mut ProjectWorkspace,
+    change_review: &ChangeReview,
+    area: Rect,
+    code_theme: &CodeTheme<'_>,
+) {
     let panes = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
         .split(area);
     render_project_explorer(f, workspace, panes[0]);
-    render_project_editor(f, workspace, panes[1]);
+    if change_review.is_visible {
+        render_change_review(
+            f,
+            change_review,
+            panes[1],
+            workspace.focus == WorkspaceFocus::Review,
+        );
+    } else {
+        render_project_editor(f, workspace, panes[1], code_theme);
+    }
+}
+
+fn render_change_review(
+    f: &mut Frame<'_>,
+    review: &ChangeReview,
+    area: Rect,
+    is_focused: bool,
+) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(28), Constraint::Min(4), Constraint::Length(1)])
+        .split(area);
+    let files = review
+        .files
+        .iter()
+        .map(|path| {
+            let marker = if review.is_reviewed(path) { "[A]" } else { "[ ]" };
+            ListItem::new(format!("{marker} {}", path.display()))
+        })
+        .collect::<Vec<_>>();
+    let mut state = ratatui::widgets::ListState::default();
+    if !files.is_empty() {
+        state.select(Some(review.selected));
+    }
+    let list = List::new(files)
+        .block(
+            Block::default()
+                .title(" Agent Change Review ")
+                .borders(Borders::ALL)
+                .style(focused_border(is_focused)),
+        )
+        .highlight_style(Style::default().bg(Color::Blue).fg(Color::White));
+    f.render_stateful_widget(list, chunks[0], &mut state);
+    let visible = review
+        .lines
+        .iter()
+        .skip(review.scroll)
+        .map(|line| {
+            let color = if line.starts_with('+') && !line.starts_with("+++") {
+                Color::Green
+            } else if line.starts_with('-') && !line.starts_with("---") {
+                Color::Red
+            } else if line.starts_with("@@") {
+                Color::Cyan
+            } else {
+                Color::Gray
+            };
+            Line::styled(line.clone(), Style::default().fg(color))
+        })
+        .collect::<Vec<_>>();
+    f.render_widget(
+        Paragraph::new(visible).block(Block::default().title(" Diff ").borders(Borders::ALL)),
+        chunks[1],
+    );
+    f.render_widget(Paragraph::new(review.status.clone()), chunks[2]);
+}
+
+fn render_completion_menu(f: &mut Frame<'_>, menu: &CompletionMenu, area: Rect) {
+    if menu.items.is_empty() {
+        return;
+    }
+    let width = area.width.min(44);
+    let height = (menu.items.len() as u16 + 2).min(10).min(area.height);
+    let popup = Rect {
+        x: area.right().saturating_sub(width),
+        y: area.bottom().saturating_sub(height),
+        width,
+        height,
+    };
+    let items = menu
+        .items
+        .iter()
+        .map(|item| ListItem::new(format!("{}  {}", item.label, item.detail)))
+        .collect::<Vec<_>>();
+    let mut state = ratatui::widgets::ListState::default();
+    state.select(Some(menu.selected));
+    f.render_widget(Clear, popup);
+    f.render_stateful_widget(
+        List::new(items)
+            .block(Block::default().title(" Completion ").borders(Borders::ALL))
+            .highlight_style(Style::default().bg(Color::Blue).fg(Color::White)),
+        popup,
+        &mut state,
+    );
 }
 
 fn render_project_explorer(f: &mut Frame<'_>, workspace: &ProjectWorkspace, area: Rect) {
@@ -275,13 +407,39 @@ fn render_project_explorer(f: &mut Frame<'_>, workspace: &ProjectWorkspace, area
     f.render_stateful_widget(list, area, &mut state);
 }
 
-fn render_project_editor(f: &mut Frame<'_>, workspace: &mut ProjectWorkspace, area: Rect) {
+fn render_project_editor(
+    f: &mut Frame<'_>,
+    workspace: &mut ProjectWorkspace,
+    area: Rect,
+    code_theme: &CodeTheme<'_>,
+) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(3), Constraint::Length(1)])
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(1),
+        ])
         .split(area);
     let is_focused = workspace.focus == WorkspaceFocus::Editor;
-    let Some(document) = workspace.editor.as_mut() else {
+    let tabs = workspace
+        .documents
+        .iter()
+        .enumerate()
+        .map(|(index, document)| {
+            let dirty = if document.is_dirty { "*" } else { "" };
+            let style = if Some(index) == workspace.active_document {
+                Style::default().fg(Color::Black).bg(Color::Cyan)
+            } else {
+                Style::default().fg(Color::Gray).bg(Color::DarkGray)
+            };
+            Span::styled(format!(" {}{dirty} ", document.file_name()), style)
+        })
+        .collect::<Vec<_>>();
+    f.render_widget(Paragraph::new(Line::from(tabs)), chunks[0]);
+
+    let status = workspace.status.clone();
+    let Some(document) = workspace.active_document_mut() else {
         let empty = Paragraph::new("Select a text file in Project Explorer and press Enter.")
             .block(
                 Block::default()
@@ -289,12 +447,12 @@ fn render_project_editor(f: &mut Frame<'_>, workspace: &mut ProjectWorkspace, ar
                     .borders(Borders::ALL)
                     .style(focused_border(is_focused)),
             );
-        f.render_widget(empty, chunks[0]);
-        f.render_widget(Paragraph::new(workspace.status.clone()), chunks[1]);
+        f.render_widget(empty, chunks[1]);
+        f.render_widget(Paragraph::new(status), chunks[2]);
         return;
     };
 
-    let visible_height = chunks[0].height.saturating_sub(2) as usize;
+    let visible_height = chunks[1].height.saturating_sub(2) as usize;
     if document.cursor_line < document.scroll_line {
         document.scroll_line = document.cursor_line;
     } else if visible_height > 0
@@ -303,33 +461,46 @@ fn render_project_editor(f: &mut Frame<'_>, workspace: &mut ProjectWorkspace, ar
         document.scroll_line = document.cursor_line + 1 - visible_height;
     }
     let number_width = document.lines.len().max(1).to_string().len();
-    let content_width = chunks[0]
+    let content_width = chunks[1]
         .width
         .saturating_sub(number_width as u16 + 3) as usize;
-    let horizontal_scroll = document
-        .cursor_column
+    let visual_cursor_column = visual_column(
+        &document.lines[document.cursor_line],
+        document.cursor_column,
+        CODE_TAB_WIDTH,
+    );
+    let horizontal_scroll = visual_cursor_column
         .saturating_sub(content_width.saturating_sub(1));
-    let lines = document
-        .lines
-        .iter()
-        .enumerate()
-        .skip(document.scroll_line)
-        .take(visible_height)
-        .map(|(index, line)| {
-            let visible = line
-                .chars()
-                .skip(horizontal_scroll)
-                .take(content_width)
-                .collect::<String>();
-            Line::from(vec![
-                Span::styled(
-                    format!("{:>number_width$} ", index + 1),
-                    Style::default().fg(Color::DarkGray),
-                ),
-                Span::raw(visible),
-            ])
-        })
-        .collect::<Vec<_>>();
+    let syntax = document
+        .path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .and_then(|extension| code_theme.syntax_set.find_syntax_by_extension(extension))
+        .unwrap_or_else(|| code_theme.syntax_set.find_syntax_plain_text());
+    let mut highlighter = HighlightLines::new(syntax, code_theme.theme);
+    let mut lines = Vec::with_capacity(visible_height);
+    for (index, line) in document.lines.iter().enumerate() {
+        let expanded_line = expand_tabs(line, CODE_TAB_WIDTH);
+        let ranges = highlighter
+            .highlight_line(&expanded_line, code_theme.syntax_set)
+            .unwrap_or_default();
+        if index < document.scroll_line {
+            continue;
+        }
+        if index >= document.scroll_line + visible_height {
+            break;
+        }
+        let mut spans = vec![Span::styled(
+            format!("{:>number_width$} ", index + 1),
+            Style::default().fg(Color::DarkGray),
+        )];
+        spans.extend(clipped_syntax_spans(
+            ranges,
+            horizontal_scroll,
+            content_width,
+        ));
+        lines.push(Line::from(spans));
+    }
     let dirty_marker = if document.is_dirty { " *" } else { "" };
     let editor = Paragraph::new(lines).block(
         Block::default()
@@ -337,22 +508,94 @@ fn render_project_editor(f: &mut Frame<'_>, workspace: &mut ProjectWorkspace, ar
             .borders(Borders::ALL)
             .style(focused_border(is_focused)),
     );
-    f.render_widget(editor, chunks[0]);
-    f.render_widget(Paragraph::new(workspace.status.clone()), chunks[1]);
+    f.render_widget(editor, chunks[1]);
+    f.render_widget(Paragraph::new(status), chunks[2]);
 
-    if is_focused && chunks[0].width > number_width as u16 + 3 && chunks[0].height > 2 {
-        let cursor_x = chunks[0].x
+    if is_focused && chunks[1].width > number_width as u16 + 3 && chunks[1].height > 2 {
+        let cursor_x = chunks[1].x
             + number_width as u16
             + 2
-            + document.cursor_column.saturating_sub(horizontal_scroll) as u16;
-        let cursor_y = chunks[0].y
+            + visual_cursor_column.saturating_sub(horizontal_scroll) as u16;
+        let cursor_y = chunks[1].y
             + 1
             + document.cursor_line.saturating_sub(document.scroll_line) as u16;
         f.set_cursor_position((
-            cursor_x.min(chunks[0].right().saturating_sub(2)),
-            cursor_y.min(chunks[0].bottom().saturating_sub(2)),
+            cursor_x.min(chunks[1].right().saturating_sub(2)),
+            cursor_y.min(chunks[1].bottom().saturating_sub(2)),
         ));
     }
+}
+
+fn clipped_syntax_spans(
+    ranges: Vec<(SynStyle, &str)>,
+    skip: usize,
+    width: usize,
+) -> Vec<Span<'static>> {
+    let visible_end = skip.saturating_add(width);
+    let mut offset = 0usize;
+    let mut spans = Vec::new();
+    for (syntax_style, text) in ranges {
+        let text_length = text.chars().count();
+        let range_start = offset.max(skip);
+        let range_end = offset.saturating_add(text_length).min(visible_end);
+        if range_start < range_end {
+            let visible = text
+                .chars()
+                .skip(range_start - offset)
+                .take(range_end - range_start)
+                .collect::<String>();
+            spans.push(Span::styled(visible, terminal_syntax_style(syntax_style)));
+        }
+        offset += text_length;
+        if offset >= visible_end {
+            break;
+        }
+    }
+    spans
+}
+
+fn terminal_syntax_style(syntax_style: SynStyle) -> Style {
+    let mut style = Style::default().fg(Color::Rgb(
+        syntax_style.foreground.r,
+        syntax_style.foreground.g,
+        syntax_style.foreground.b,
+    ));
+    let font = syntax_style.font_style;
+    if font.contains(syntect::highlighting::FontStyle::BOLD) {
+        style = style.add_modifier(Modifier::BOLD);
+    }
+    if font.contains(syntect::highlighting::FontStyle::ITALIC) {
+        style = style.add_modifier(Modifier::ITALIC);
+    }
+    if font.contains(syntect::highlighting::FontStyle::UNDERLINE) {
+        style = style.add_modifier(Modifier::UNDERLINED);
+    }
+    style
+}
+
+fn expand_tabs(line: &str, tab_width: usize) -> String {
+    let mut expanded = String::with_capacity(line.len());
+    let mut column = 0usize;
+    for character in line.chars() {
+        if character == '\t' {
+            let spaces = tab_width - column % tab_width;
+            expanded.push_str(&" ".repeat(spaces));
+            column += spaces;
+        } else {
+            expanded.push(character);
+            column += 1;
+        }
+    }
+    expanded
+}
+
+fn visual_column(line: &str, character_column: usize, tab_width: usize) -> usize {
+    expand_tabs(
+        &line.chars().take(character_column).collect::<String>(),
+        tab_width,
+    )
+    .chars()
+    .count()
 }
 
 /// The items shown in the Tools dropdown, reflecting the live shell-policy and
@@ -366,7 +609,7 @@ fn tool_menu_items(app: &App) -> Vec<String> {
             "[ ] Project Explorer"
         }
         .to_string(),
-        "Git".to_string(),
+        if app.change_review.is_visible { "[*] Agent Change Review" } else { "[ ] Agent Change Review" }.to_string(),
         if app.shell_policy == ShellPolicy::Unrestricted { "[*] Shell: On (unrestricted)" } else { "[ ] Shell: On (unrestricted)" }.to_string(),
         if app.shell_policy == ShellPolicy::NoShell { "[*] Shell: Off (no commands)" } else { "[ ] Shell: Off (no commands)" }.to_string(),
         if app.auto_approve_tools.load(std::sync::atomic::Ordering::SeqCst) { "[*] Bypass Permissions (Autonomous)" } else { "[ ] Bypass Permissions" }.to_string(),
@@ -434,7 +677,12 @@ fn render_dropdown(f: &mut Frame<'_>, app: &mut App) {
         1 => vec!["Undo".to_string(), "Redo".to_string(), "Cut".to_string(), "Copy".to_string(), "Paste".to_string()],
         2 => vec!["DeepSeek".to_string(), "OpenAI".to_string(), "Anthropic".to_string(), "Local".to_string()],
         3 => tool_menu_items(app),
-        4 => vec!["Find in Chat...".to_string(), "Find File...".to_string()],
+        4 => vec![
+            "Find in Chat...".to_string(),
+            "Find Next in File...".to_string(),
+            "Find Previous in File...".to_string(),
+            "Replace in File...".to_string(),
+        ],
         5 => vec!["View Installed Skills...".to_string(), "Install from URL...".to_string()],
         6 => vec!["About".to_string(), "Documentation".to_string()],
         _ => vec![],
@@ -486,11 +734,61 @@ fn render_popup(f: &mut Frame<'_>, app: &mut App, size: Rect) {
                 .title(" Unsaved Editor Changes ")
                 .borders(Borders::ALL)
                 .style(Style::default().bg(Color::Red).fg(Color::White));
-            let content = "\nThe open file has unsaved changes.\n\nDiscard them and quit? [Y/N]";
+            let content = "\nEditor tabs have unsaved changes.\nThey will remain in session recovery.\n\nQuit now? [Y/N]";
             let popup = Paragraph::new(content)
                 .block(block)
                 .alignment(ratatui::layout::Alignment::Center);
             f.render_widget(popup, area);
+        }
+        PopupType::UnsavedTabClose => {
+            let block = Block::default()
+                .title(" Close Unsaved Tab ")
+                .borders(Borders::ALL)
+                .style(Style::default().bg(Color::Red).fg(Color::White));
+            let popup = Paragraph::new("\nDiscard this tab's unsaved changes? [Y/N]")
+                .block(block)
+                .alignment(ratatui::layout::Alignment::Center);
+            f.render_widget(popup, area);
+        }
+        PopupType::EditorFind { query, reverse } => {
+            let direction = if *reverse { "previous" } else { "next" };
+            let text = format!("\nFind {direction}:\n> {query}\n\nEnter: find | Esc: cancel");
+            f.render_widget(
+                Paragraph::new(text).block(Block::default().title(" Find in File ").borders(Borders::ALL)),
+                area,
+            );
+        }
+        PopupType::EditorReplace { query, replacement, editing_replacement } => {
+            let query_marker = if *editing_replacement { " " } else { ">" };
+            let replacement_marker = if *editing_replacement { ">" } else { " " };
+            let text = format!("\n{query_marker} Find: {query}\n{replacement_marker} Replace: {replacement}\n\nTab: switch field | Enter: replace all | Esc: cancel");
+            f.render_widget(
+                Paragraph::new(text).block(Block::default().title(" Replace in File ").borders(Borders::ALL)),
+                area,
+            );
+        }
+        PopupType::NewProjectFile { name } => {
+            let text = format!("\nNew file name:\n> {name}\n\nEnter: create | Esc: cancel");
+            f.render_widget(
+                Paragraph::new(text).block(Block::default().title(" New Project File ").borders(Borders::ALL)),
+                area,
+            );
+        }
+        PopupType::RenameProjectEntry { name } => {
+            let text = format!("\nNew name:\n> {name}\n\nEnter: rename | Esc: cancel");
+            f.render_widget(
+                Paragraph::new(text).block(Block::default().title(" Rename Project Entry ").borders(Borders::ALL)),
+                area,
+            );
+        }
+        PopupType::RevertProjectChange => {
+            let text = "\nRevert the selected tracked file to HEAD?\nA backup will be saved under ~/.fugue/review-backups.\n\nContinue? [Y/N]";
+            f.render_widget(
+                Paragraph::new(text)
+                    .block(Block::default().title(" Revert Reviewed Change ").borders(Borders::ALL))
+                    .alignment(ratatui::layout::Alignment::Center),
+                area,
+            );
         }
         PopupType::SearchPrompt { query } => {
             let block = Block::default().title(" Find in Chat ").borders(Borders::ALL).style(Style::default().bg(Color::Blue).fg(Color::White));
@@ -605,6 +903,92 @@ fn handle_popup_key(app: &mut App, key: &event::KeyEvent) -> bool {
             KeyCode::Char('y') | KeyCode::Char('Y') => {
                 app.exit_requested = true;
                 app.popup = None;
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => app.popup = None,
+            _ => {}
+        },
+        PopupType::UnsavedTabClose => match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => {
+                app.project.force_close_active_document();
+                persist_project_workspace(app);
+                app.popup = None;
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => app.popup = None,
+            _ => {}
+        },
+        PopupType::EditorFind { query, reverse } => match key.code {
+            KeyCode::Char(character) if !key.modifiers.contains(KeyModifiers::CONTROL) => query.push(character),
+            KeyCode::Backspace => { query.pop(); }
+            KeyCode::Enter => {
+                app.editor_search_query = query.clone();
+                let found = app
+                    .project
+                    .active_document_mut()
+                    .is_some_and(|document| document.find_next(query, *reverse));
+                app.project.status = if found { format!("Found '{query}'.") } else { format!("No match for '{query}'.") };
+                app.popup = None;
+            }
+            KeyCode::Esc => app.popup = None,
+            _ => {}
+        },
+        PopupType::EditorReplace { query, replacement, editing_replacement } => match key.code {
+            KeyCode::Tab => *editing_replacement = !*editing_replacement,
+            KeyCode::Char(character) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if *editing_replacement { replacement.push(character); } else { query.push(character); }
+            }
+            KeyCode::Backspace => {
+                if *editing_replacement { replacement.pop(); } else { query.pop(); }
+            }
+            KeyCode::Enter => {
+                let count = app
+                    .project
+                    .active_document_mut()
+                    .map(|document| document.replace_all(query, replacement))
+                    .unwrap_or(0);
+                app.project.status = format!("Replaced {count} occurrence(s).");
+                sync_language_document(app);
+                persist_project_workspace(app);
+                app.popup = None;
+            }
+            KeyCode::Esc => app.popup = None,
+            _ => {}
+        },
+        PopupType::NewProjectFile { name } => match key.code {
+            KeyCode::Char(character) if !key.modifiers.contains(KeyModifiers::CONTROL) => name.push(character),
+            KeyCode::Backspace => { name.pop(); }
+            KeyCode::Enter => {
+                let name = name.clone();
+                app.popup = None;
+                if let Err(error) = app.project.create_file(&name) {
+                    app.project.status = error;
+                } else {
+                    app.change_review.is_visible = false;
+                }
+                persist_project_workspace(app);
+            }
+            KeyCode::Esc => app.popup = None,
+            _ => {}
+        },
+        PopupType::RenameProjectEntry { name } => match key.code {
+            KeyCode::Char(character) if !key.modifiers.contains(KeyModifiers::CONTROL) => name.push(character),
+            KeyCode::Backspace => { name.pop(); }
+            KeyCode::Enter => {
+                let name = name.clone();
+                app.popup = None;
+                if let Err(error) = app.project.rename_selected(&name) {
+                    app.project.status = error;
+                }
+                persist_project_workspace(app);
+            }
+            KeyCode::Esc => app.popup = None,
+            _ => {}
+        },
+        PopupType::RevertProjectChange => match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => {
+                app.popup = None;
+                if let Err(error) = app.change_review.revert_selected(&app.project.root) {
+                    app.change_review.status = error;
+                }
             }
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => app.popup = None,
             _ => {}
@@ -756,7 +1140,7 @@ fn handle_skill_install_confirmation(app: &mut App, key: &event::KeyEvent) {
 }
 
 fn sync_editor_file_tracker(app: &mut App) {
-    let Some(document) = app.project.editor.as_ref() else {
+    let Some(document) = app.project.active_document() else {
         return;
     };
     let content = document.content();
@@ -771,6 +1155,76 @@ fn sync_editor_file_tracker(app: &mut App) {
     }
 }
 
+fn poll_language_events(app: &mut App) {
+    let mut became_ready = false;
+    while let Some(event) = app.language_service.try_event() {
+        match event {
+            LanguageEvent::Status(status) => {
+                app.language_service.status = status.clone();
+                if status.starts_with("rust-analyzer ready") {
+                    app.language_service.finish_initialize();
+                    became_ready = true;
+                }
+                app.project.status = status;
+            }
+            LanguageEvent::Completions(items) => {
+                if !items.is_empty() {
+                    app.completions.set_items(items);
+                }
+            }
+            LanguageEvent::Diagnostics { path, items } => {
+                if app.project.active_document().is_some_and(|document| document.path == path)
+                    && let Some(diagnostic) = items.first()
+                {
+                    app.project.status = format!(
+                        "L{} [{}]: {}",
+                        diagnostic.line, diagnostic.severity, diagnostic.message
+                    );
+                }
+                app.diagnostics.insert(path, items);
+            }
+        }
+    }
+    if became_ready {
+        sync_language_document(app);
+    }
+}
+
+fn request_editor_completion(app: &mut App) {
+    let Some(document) = app.project.active_document() else {
+        return;
+    };
+    app.completions.set_items(local_completions(document));
+    if let Err(error) = app.language_service.request_completion(document) {
+        app.project.status = error;
+    } else {
+        app.project.status = "Requesting rust-analyzer completions...".to_string();
+    }
+}
+
+fn persist_project_workspace(app: &mut App) {
+    if let Err(error) = crate::workspace_recovery::save(&app.project) {
+        app.project.status = error;
+    }
+}
+
+fn sync_language_document(app: &mut App) {
+    if let Some(document) = app.project.active_document() {
+        app.language_service.sync_document(document);
+    }
+}
+
+fn next_workspace_focus(current: WorkspaceFocus, review_visible: bool) -> WorkspaceFocus {
+    if !review_visible {
+        return current.next();
+    }
+    match current {
+        WorkspaceFocus::Chat => WorkspaceFocus::ProjectExplorer,
+        WorkspaceFocus::ProjectExplorer | WorkspaceFocus::Editor => WorkspaceFocus::Review,
+        WorkspaceFocus::Review => WorkspaceFocus::Chat,
+    }
+}
+
 fn handle_project_workspace_key(app: &mut App, key: &event::KeyEvent) {
     match app.project.focus {
         WorkspaceFocus::Chat => {}
@@ -779,9 +1233,20 @@ fn handle_project_workspace_key(app: &mut App, key: &event::KeyEvent) {
             KeyCode::Down => app.project.select_next(),
             KeyCode::Enter => {
                 app.project.open_selected();
+                if app.project.focus == WorkspaceFocus::Editor {
+                    app.change_review.is_visible = false;
+                }
                 sync_editor_file_tracker(app);
             }
             KeyCode::Backspace => app.project.go_to_parent(),
+            KeyCode::Char('n') if key.modifiers.is_empty() => {
+                app.popup = Some(PopupType::NewProjectFile { name: String::new() });
+            }
+            KeyCode::F(2) => {
+                if let Some(name) = app.project.selected_name() {
+                    app.popup = Some(PopupType::RenameProjectEntry { name: name.to_string() });
+                }
+            }
             KeyCode::Char('r') if key.modifiers.is_empty() => {
                 if let Err(error) = app.project.refresh() {
                     app.project.status = error;
@@ -793,18 +1258,83 @@ fn handle_project_workspace_key(app: &mut App, key: &event::KeyEvent) {
             _ => {}
         },
         WorkspaceFocus::Editor => {
-            if key.modifiers.contains(KeyModifiers::CONTROL)
-                && key.code == KeyCode::Char('s')
-            {
-                app.project.save_editor();
-                sync_editor_file_tracker(app);
+            if key.modifiers.contains(KeyModifiers::CONTROL) {
+                match key.code {
+                    KeyCode::Char('s') => {
+                        app.project.save_editor();
+                        sync_editor_file_tracker(app);
+                    }
+                    KeyCode::Tab => app.project.select_next_document(
+                        key.modifiers.contains(KeyModifiers::SHIFT),
+                    ),
+                    KeyCode::Char('w') => match app.project.close_active_document() {
+                        Ok(()) => app.project.status = "Closed editor tab.".to_string(),
+                        Err(_) => app.popup = Some(PopupType::UnsavedTabClose),
+                    },
+                    KeyCode::Char('f') => {
+                        app.popup = Some(PopupType::EditorFind { query: String::new(), reverse: false });
+                    }
+                    KeyCode::Char('h') => {
+                        app.popup = Some(PopupType::EditorReplace {
+                            query: String::new(),
+                            replacement: String::new(),
+                            editing_replacement: false,
+                        });
+                    }
+                    KeyCode::Char(' ') => request_editor_completion(app),
+                    _ => {
+                        if let Some(document) = app.project.active_document_mut() {
+                            document.handle_key(key);
+                        }
+                    }
+                }
             } else if key.code == KeyCode::Esc {
                 app.project.focus = WorkspaceFocus::ProjectExplorer;
-            } else if let Some(document) = app.project.editor.as_mut() {
+            } else if key.code == KeyCode::F(3) {
+                if let Some(document) = app.project.active_document_mut() {
+                    let found = document.find_next(
+                        &app.editor_search_query,
+                        key.modifiers.contains(KeyModifiers::SHIFT),
+                    );
+                    app.project.status = if found {
+                        format!("Found '{}'.", app.editor_search_query)
+                    } else {
+                        "No active file search. Use Ctrl+F first.".to_string()
+                    };
+                }
+            } else if let Some(document) = app.project.active_document_mut() {
                 document.handle_key(key);
             }
         }
+        WorkspaceFocus::Review => match key.code {
+            KeyCode::Up => app.change_review.select_previous(&app.project.root),
+            KeyCode::Down => app.change_review.select_next(&app.project.root),
+            KeyCode::PageUp => app.change_review.scroll_up(),
+            KeyCode::PageDown => app.change_review.scroll_down(),
+            KeyCode::Char('a') | KeyCode::Char('A') => app.change_review.mark_reviewed(),
+            KeyCode::Char('r') | KeyCode::Char('R') => {
+                app.popup = Some(PopupType::RevertProjectChange);
+            }
+            KeyCode::Enter => {
+                let path = app.change_review.selected_path().map(ToOwned::to_owned);
+                let line = app.change_review.first_changed_line();
+                if let Some(path) = path {
+                    app.project.open_file_path(app.project.root.join(path));
+                    if let (Some(document), Some(line)) = (app.project.active_document_mut(), line) {
+                        document.jump_to_line(line);
+                    }
+                    app.change_review.is_visible = false;
+                }
+            }
+            KeyCode::Esc => {
+                app.change_review.is_visible = false;
+                app.project.focus = WorkspaceFocus::Editor;
+            }
+            _ => {}
+        },
     }
+    sync_language_document(app);
+    persist_project_workspace(app);
 }
 
 pub(crate) async fn run_app<B: Backend<Error = io::Error>>(terminal: &mut Terminal<B>, app: &mut App) -> io::Result<()> {
@@ -814,6 +1344,7 @@ pub(crate) async fn run_app<B: Backend<Error = io::Error>>(terminal: &mut Termin
     let (tx, mut rx) = mpsc::unbounded_channel::<ChatMessage>();
 
     loop {
+        poll_language_events(app);
         terminal.draw(|f| {
             let size = f.area();
             
@@ -875,7 +1406,18 @@ pub(crate) async fn run_app<B: Backend<Error = io::Error>>(terminal: &mut Termin
             let input_title = if app.is_waiting_for_llm { " Input (Thinking...) " } else { " Input " };
             render_input_box(f, app, &chat_chunks, is_searching, input_title);
             if let Some(project_area) = project_area {
-                render_project_workspace(f, &mut app.project, project_area);
+                let code_theme = CodeTheme {
+                    syntax_set: &app.syntax_set,
+                    theme: &app.theme_set.themes["base16-ocean.dark"],
+                };
+                render_project_workspace(
+                    f,
+                    &mut app.project,
+                    &app.change_review,
+                    project_area,
+                    &code_theme,
+                );
+                render_completion_menu(f, &app.completions, project_area);
             }
 
             // --- 3. Dropdown Popups ---
@@ -895,12 +1437,7 @@ pub(crate) async fn run_app<B: Backend<Error = io::Error>>(terminal: &mut Termin
                         continue;
                     }
                     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-                        if app
-                            .project
-                            .editor
-                            .as_ref()
-                            .is_some_and(|document| document.is_dirty)
-                        {
+                        if app.project.has_unsaved_documents() {
                             app.popup = Some(PopupType::UnsavedEditorQuit);
                             continue;
                         }
@@ -912,6 +1449,31 @@ pub(crate) async fn run_app<B: Backend<Error = io::Error>>(terminal: &mut Termin
                             return Ok(());
                         }
                         continue; // Skip all other key handling if popup is open
+                    }
+
+                    if !app.completions.items.is_empty() {
+                        match key.code {
+                            KeyCode::Up => app.completions.select_previous(),
+                            KeyCode::Down => app.completions.select_next(),
+                            KeyCode::Enter | KeyCode::Tab => {
+                                let completion = app.completions.selected_item();
+                                app.completions.close();
+                                if let (Some(document), Some(completion)) =
+                                    (app.project.active_document_mut(), completion)
+                                {
+                                    if completion.replaces_prefix {
+                                        document.replace_word_prefix(&completion.insert_text);
+                                    } else {
+                                        document.insert_text(&completion.insert_text);
+                                    }
+                                }
+                                sync_language_document(app);
+                                persist_project_workspace(app);
+                            }
+                            KeyCode::Esc => app.completions.close(),
+                            _ => app.completions.close(),
+                        }
+                        continue;
                     }
 
                     if app.active_search_query.is_some() {
@@ -935,9 +1497,29 @@ pub(crate) async fn run_app<B: Backend<Error = io::Error>>(terminal: &mut Termin
                         continue;
                     }
 
-                    if app.active_menu_index.is_none() && key.code == KeyCode::Tab {
+                    if app.active_menu_index.is_none()
+                        && key.modifiers.contains(KeyModifiers::CONTROL)
+                        && key.code == KeyCode::Char('d')
+                        && app.project.is_visible
+                    {
+                        app.change_review.toggle(&app.project.root);
+                        app.project.focus = if app.change_review.is_visible {
+                            WorkspaceFocus::Review
+                        } else {
+                            WorkspaceFocus::Editor
+                        };
+                        continue;
+                    }
+
+                    if app.active_menu_index.is_none()
+                        && key.code == KeyCode::Tab
+                        && key.modifiers.is_empty()
+                    {
                         app.project.focus = if app.project.is_visible {
-                            app.project.focus.next()
+                            next_workspace_focus(
+                                app.project.focus,
+                                app.change_review.is_visible,
+                            )
                         } else {
                             WorkspaceFocus::Chat
                         };
@@ -1196,4 +1778,69 @@ pub(crate) fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(popup_layout[1])[1]
+}
+
+#[cfg(test)]
+mod rendering_tests {
+    use super::*;
+
+    fn syntax_style(red: u8) -> SynStyle {
+        SynStyle {
+            foreground: syntect::highlighting::Color {
+                r: red,
+                g: 20,
+                b: 30,
+                a: 255,
+            },
+            background: syntect::highlighting::Color {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 255,
+            },
+            font_style: syntect::highlighting::FontStyle::empty(),
+        }
+    }
+
+    #[test]
+    fn fenced_content_starts_on_a_clean_line_after_its_role() {
+        assert_eq!(
+            prefixed_content("Agent", "```rust\nfn main() {}\n```"),
+            "Agent:\n```rust\nfn main() {}\n```"
+        );
+        assert_eq!(prefixed_content("Agent", "hello"), "Agent: hello");
+    }
+
+    #[test]
+    fn highlighted_editor_spans_clip_without_losing_style_boundaries() {
+        let spans = clipped_syntax_spans(
+            vec![(syntax_style(10), "abcdef"), (syntax_style(200), "ghij")],
+            4,
+            4,
+        );
+
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].content.as_ref(), "ef");
+        assert_eq!(spans[1].content.as_ref(), "gh");
+        assert_eq!(spans[0].style.fg, Some(Color::Rgb(10, 20, 30)));
+        assert_eq!(spans[1].style.fg, Some(Color::Rgb(200, 20, 30)));
+    }
+
+    #[test]
+    fn tabs_expand_to_stable_code_columns_without_changing_editor_text() {
+        assert_eq!(expand_tabs("\tlet\tx", 4), "    let x");
+        assert_eq!(visual_column("\tlet", 2, 4), 5);
+    }
+
+    #[test]
+    fn focus_cycle_uses_the_visible_review_instead_of_hidden_editor() {
+        assert_eq!(
+            next_workspace_focus(WorkspaceFocus::ProjectExplorer, true),
+            WorkspaceFocus::Review
+        );
+        assert_eq!(
+            next_workspace_focus(WorkspaceFocus::ProjectExplorer, false),
+            WorkspaceFocus::Editor
+        );
+    }
 }

@@ -29,7 +29,10 @@ something from below, import it; never make a leaf import one of its dependents.
 | `policy.rs`   | ShellPolicy, runaway-cost limits, dispatched-agent policy |
 | `skills.rs`   | Skill struct, parse/load/resolve, system-prompt gen, sys_msg |
 | `skill_installer.rs` | Confined remote download, isolated LLM safety review, pending-install validation, create-new persistence |
-| `project.rs` | Project-root-confined explorer and UTF-8 text-editor state, navigation, editing, and saving |
+| `project.rs` | Project-root-confined explorer, editor buffers, tabs, undo/redo, search, and safe file operations |
+| `workspace_recovery.rs` | Versioned, bounded, project-relative recovery snapshots for unsaved editor sessions |
+| `change_review.rs` | Read-only Git diff discovery plus explicit, backed-up tracked-file reverts |
+| `language_service.rs` | Rust-analyzer JSON-RPC bridge, diagnostics, and reusable completion state |
 | `file_tools.rs`| EVERY file tool (`tool_*`), FileTracker edit-safety protocol, the mutating-tool set, tool dispatch + approval summaries |
 | `tools.rs`    | `get_tools` — the LLM-facing tool schema surface |
 | `signals.rs`  | The agent<->UI out-of-band signal protocol (DONE, PERMISSION_REQUEST, ...) |
@@ -60,6 +63,15 @@ remote skill content directly. URL installs retain a bounded provenance sidecar
 and, on Windows filesystems that support it, a `Zone.Identifier` Mark of the
 Web. Model prompts continue to label the body as untrusted external content and
 refuse to load it if its SHA-256 no longer matches the reviewed download.
+
+## Editor trust boundaries
+
+Editor recovery stores only project-relative paths and rejects absolute paths,
+parent traversal, oversized snapshots, unsupported versions, and missing files.
+Project creation and rename accept one path component and never overwrite an
+existing destination. Change review does not delete untracked files; reverting
+a tracked file requires confirmation and first copies the current bytes to
+`~/.fugue/review-backups`.
 
 ## Verification
 

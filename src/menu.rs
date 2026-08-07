@@ -11,7 +11,7 @@ pub(crate) fn get_menu_item_count(menu_idx: usize) -> usize {
         1 => 5, // Edit
         2 => 4, // Providers
         3 => 6, // Tools (3 utilities + 2 shell policy choices + 1 auto approve)
-        4 => 2, // Search
+        4 => 4, // Search
         5 => 2, // Skills
         6 => 2, // Help
         _ => 0,
@@ -21,7 +21,9 @@ pub(crate) fn get_menu_item_count(menu_idx: usize) -> usize {
 pub(crate) fn execute_menu_action(app: &mut App, menu_idx: usize, item_idx: usize) -> bool {
     match menu_idx {
         0 => { // File
-            if item_idx == 1 { // Import
+            if item_idx == 0 {
+                app.popup = Some(PopupType::NewProjectFile { name: String::new() });
+            } else if item_idx == 1 { // Import
                 if app.is_dirty && app.chat_history.len() > 1 {
                     app.popup = Some(PopupType::ImportWarning { selected: 2 }); // Default cancel
                 } else {
@@ -30,12 +32,7 @@ pub(crate) fn execute_menu_action(app: &mut App, menu_idx: usize, item_idx: usiz
             } else if item_idx == 2 { // Export
                 open_file_selector(app, true);
             } else if item_idx == 3 { // Quit
-                if app
-                    .project
-                    .editor
-                    .as_ref()
-                    .is_some_and(|document| document.is_dirty)
-                {
+                if app.project.has_unsaved_documents() {
                     app.popup = Some(PopupType::UnsavedEditorQuit);
                     app.active_menu_index = None;
                     return false;
@@ -43,9 +40,31 @@ pub(crate) fn execute_menu_action(app: &mut App, menu_idx: usize, item_idx: usiz
                 return true; 
             }
         }
+        1 => {
+            if let Some(document) = app.project.active_document_mut() {
+                match item_idx {
+                    0 => document.undo(),
+                    1 => document.redo(),
+                    _ => {}
+                }
+            }
+            if let Some(document) = app.project.active_document() {
+                app.language_service.sync_document(document);
+            }
+            if let Err(error) = crate::workspace_recovery::save(&app.project) {
+                app.project.status = error;
+            }
+        }
         3 => { // Tools
             if item_idx == 1 {
                 app.project.toggle_visibility();
+            } else if item_idx == 2 {
+                app.change_review.toggle(&app.project.root);
+                app.project.focus = if app.change_review.is_visible {
+                    crate::project::WorkspaceFocus::Review
+                } else {
+                    crate::project::WorkspaceFocus::Editor
+                };
             }
             let chosen = match item_idx {
                 3 => Some(ShellPolicy::Unrestricted),
@@ -92,8 +111,18 @@ pub(crate) fn execute_menu_action(app: &mut App, menu_idx: usize, item_idx: usiz
                 }
             }
         }
-        4 if item_idx == 0 => { // Search -> Find in Chat...
-            app.popup = Some(PopupType::SearchPrompt { query: String::new() });
+        4 => {
+            app.popup = match item_idx {
+                0 => Some(PopupType::SearchPrompt { query: String::new() }),
+                1 => Some(PopupType::EditorFind { query: String::new(), reverse: false }),
+                2 => Some(PopupType::EditorFind { query: String::new(), reverse: true }),
+                3 => Some(PopupType::EditorReplace {
+                    query: String::new(),
+                    replacement: String::new(),
+                    editing_replacement: false,
+                }),
+                _ => None,
+            };
         }
         5 => { // Skills
             if item_idx == 0 { // View
