@@ -1,4 +1,4 @@
-# Refactor Plan: fugue
+# Refactor Plan: foreman-cli
 
 Status: complete — decomposition finished (phase 5 verified), followed by a
 clean-code pass over the new modules (structure-only, behavior unchanged).
@@ -7,7 +7,7 @@ clean-code pass over the new modules (structure-only, behavior unchanged).
 ## Context
 
 `src/main.rs` is a 4,053-line monolith that is a single-binary agentic CLI/TUI
-(Fugue). It couples five concerns in one file:
+(foreman-cli). It couples five concerns in one file:
 
 1. DeepSeek/OpenAI wire types and tool schemas
 2. Skill loading and LLM system-prompt generation
@@ -176,7 +176,7 @@ What moved where (each in its own commit):
   fs-mutating branch duplicated the name->function dispatch twice and inlined the
   approval summary), and execute_command (the run_command branch duplicated the
   powershell invocation across the auto-approve and approval paths).
-- menu.rs: extracted history_dir(), deduplicating the `.fugue/history` path
+- menu.rs: extracted history_dir(), deduplicating the application history path
   building that appeared in export_history and open_file_selector.
 - file_tools.rs: extracted backup_and_note(), removing the identical
   backup-succeeded/backup-failed note pattern repeated across write/edit/copy/delete.

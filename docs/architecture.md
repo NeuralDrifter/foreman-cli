@@ -1,4 +1,4 @@
-# fugue — module map
+# foreman-cli — module map
 
 Single-binary agentic CLI/TUI. One module per concern, dependency rule drawn
 below. `api`, `policy`, `skills`, `file_tools` are leaves; everything else sits
@@ -33,6 +33,7 @@ something from below, import it; never make a leaf import one of its dependents.
 | `workspace_recovery.rs` | Versioned, bounded, project-relative recovery snapshots for unsaved editor sessions |
 | `change_review.rs` | Read-only Git diff discovery plus explicit, backed-up tracked-file reverts |
 | `language_service.rs` | Rust-analyzer JSON-RPC bridge, diagnostics, and reusable completion state |
+| `app_paths.rs` | Current `~/.foreman-cli` paths and explicit compatibility with legacy `.fugue` data |
 | `file_tools.rs`| EVERY file tool (`tool_*`), FileTracker edit-safety protocol, the mutating-tool set, tool dispatch + approval summaries |
 | `tools.rs`    | `get_tools` — the LLM-facing tool schema surface |
 | `signals.rs`  | The agent<->UI out-of-band signal protocol (DONE, PERMISSION_REQUEST, ...) |
@@ -71,7 +72,12 @@ parent traversal, oversized snapshots, unsupported versions, and missing files.
 Project creation and rename accept one path component and never overwrite an
 existing destination. Change review does not delete untracked files; reverting
 a tracked file requires confirmation and first copies the current bytes to
-`~/.fugue/review-backups`.
+`~/.foreman-cli/review-backups`.
+
+The product rename keeps legacy `.fugue` skill provenance and workspace
+recovery readable. History is moved to `.foreman-cli/history` on first use when
+the filesystem permits it, with a safe legacy-directory fallback if migration
+cannot be completed.
 
 ## Verification
 

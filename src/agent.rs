@@ -1,9 +1,9 @@
 use crate::api::*;
-use crate::skills::*;
-use crate::policy::*;
 use crate::file_tools::*;
-use crate::tools::get_tools;
+use crate::policy::*;
 use crate::signals::*;
+use crate::skills::*;
+use crate::tools::get_tools;
 use std::io;
 use std::process::Command;
 use tokio::sync::mpsc;
@@ -14,10 +14,13 @@ pub(crate) fn fetch_deepseek_key() -> io::Result<String> {
         .arg("-Command")
         .arg("(Import-CliXml -Path \"$HOME\\.deepseek_key.xml\").GetNetworkCredential().Password")
         .output()?;
-        
+
     let key = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if key.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::NotFound, "Key is empty or not found"));
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "Key is empty or not found",
+        ));
     }
     Ok(key)
 }
@@ -107,7 +110,10 @@ fn activate_skill_tool(
                 active_skills.push(resolved.clone());
             }
             let _ = tx.send(sys_msg(format!("{}{}", SKILL_ACTIVATE, resolved)));
-            format!("Skill '{}' is now ACTIVE and fully loaded in context. Your system prompt has been dynamically updated.", resolved)
+            format!(
+                "Skill '{}' is now ACTIVE and fully loaded in context. Your system prompt has been dynamically updated.",
+                resolved
+            )
         }
         None => format!(
             "ERROR: no skill named '{}' is installed. NOTHING was activated and you do NOT have its instructions. Installed skills: [{}]. Call activate_skill again using an exact name from that list.",
@@ -128,7 +134,10 @@ fn deactivate_skill_tool(
     let resolved = resolve_skill_name(skills, name).unwrap_or_else(|| name.to_string());
     active_skills.retain(|s| s != &resolved);
     let _ = tx.send(sys_msg(format!("{}{}", SKILL_DEACTIVATE, resolved)));
-    format!("Skill '{}' is now DEACTIVATED and removed from context.", resolved)
+    format!(
+        "Skill '{}' is now DEACTIVATED and removed from context.",
+        resolved
+    )
 }
 
 pub(crate) struct AgentRequest {
@@ -150,93 +159,102 @@ pub(crate) fn fetch_llm_response(
     request: AgentRequest,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
     Box::pin(async move {
-    let AgentRequest {
-        history,
-        api_key,
-        tx,
-        skills,
-        mut action_rx,
-        mut active_skills,
-        shell_policy,
-        file_tracker,
-        auto_approve_tools,
-        depth,
-    } = request;
-    // Named binding, not `let _ =`: this must live until the turn ends, because
-    // dropping it is what unlocks the UI. See DoneOnDrop.
-    let _done_guard = DoneOnDrop(tx.clone());
+        let AgentRequest {
+            history,
+            api_key,
+            tx,
+            skills,
+            mut action_rx,
+            mut active_skills,
+            shell_policy,
+            file_tracker,
+            auto_approve_tools,
+            depth,
+        } = request;
+        // Named binding, not `let _ =`: this must live until the turn ends, because
+        // dropping it is what unlocks the UI. See DoneOnDrop.
+        let _done_guard = DoneOnDrop(tx.clone());
 
-    let _ = tx.send(sys_msg("Sending request to DeepSeek...".to_string()));
+        let _ = tx.send(sys_msg("Sending request to DeepSeek...".to_string()));
 
-    let client = reqwest::Client::new();
-    
-    let mut llm_history: Vec<ChatMessage> = history.into_iter().filter(|m| m.role != "system").collect();
-    llm_history.insert(0, sys_msg(get_skills_system_prompt(&skills, &active_skills)));
-    
-    let mut current_history = llm_history;
+        let client = reqwest::Client::new();
 
-    // Tool-call rounds taken so far. Without a ceiling a model that keeps asking
-    // for tools bills forever; see the runaway-cost limits above.
-    let mut turns_taken = 0usize;
-    let turn_limit = max_turns(depth);
+        let mut llm_history: Vec<ChatMessage> =
+            history.into_iter().filter(|m| m.role != "system").collect();
+        llm_history.insert(
+            0,
+            sys_msg(get_skills_system_prompt(&skills, &active_skills)),
+        );
 
-    loop {
-        if turns_taken >= turn_limit {
-            let _ = tx.send(sys_msg(format!(
-                "STOPPED: reached the limit of {} tool-call rounds for this request. \
+        let mut current_history = llm_history;
+
+        // Tool-call rounds taken so far. Without a ceiling a model that keeps asking
+        // for tools bills forever; see the runaway-cost limits above.
+        let mut turns_taken = 0usize;
+        let turn_limit = max_turns(depth);
+
+        loop {
+            if turns_taken >= turn_limit {
+                let _ = tx.send(sys_msg(format!(
+                    "STOPPED: reached the limit of {} tool-call rounds for this request. \
                  Nothing is running now and the input box is unlocked. Everything already \
                  written to disk or committed is kept — this stopped between rounds, not \
                  mid-write. To continue, just say so; if this was a planned campaign, its \
                  plan file records what is done and what is next.",
-                turn_limit
-            )));
-            break;
-        }
-        turns_taken += 1;
+                    turn_limit
+                )));
+                break;
+            }
+            turns_taken += 1;
 
-        if let Some(sys) = current_history.first_mut()
-            && sys.role == "system"
-        {
-            *sys = sys_msg(get_skills_system_prompt(&skills, &active_skills));
-        }
+            if let Some(sys) = current_history.first_mut()
+                && sys.role == "system"
+            {
+                *sys = sys_msg(get_skills_system_prompt(&skills, &active_skills));
+            }
 
-        let req_body = ChatRequest {
-            model: "deepseek-chat".to_string(),
-            messages: current_history.clone(),
-            tools: Some(get_tools(shell_policy, depth)),
-        };
+            let req_body = ChatRequest {
+                model: "deepseek-chat".to_string(),
+                messages: current_history.clone(),
+                tools: Some(get_tools(shell_policy, depth)),
+            };
 
-        let res = client
-            .post("https://api.deepseek.com/chat/completions")
-            .header("Authorization", format!("Bearer {}", api_key))
-            .json(&req_body)
-            .send()
-            .await;
+            let res = client
+                .post("https://api.deepseek.com/chat/completions")
+                .header("Authorization", format!("Bearer {}", api_key))
+                .json(&req_body)
+                .send()
+                .await;
 
-        match res {
-            Ok(response) => {
-                if response.status().is_success() {
-                    if let Ok(json) = response.json::<ChatResponse>().await
-                        && let Some(choice) = json.choices.first()
-                    {
+            match res {
+                Ok(response) => {
+                    if response.status().is_success() {
+                        if let Ok(json) = response.json::<ChatResponse>().await
+                            && let Some(choice) = json.choices.first()
+                        {
                             let msg = choice.message.clone();
                             let _ = tx.send(msg.clone());
                             current_history.push(msg.clone());
-                            
+
                             // Check for Tool Calls
                             if let Some(tool_calls) = &msg.tool_calls {
                                 for call in tool_calls {
                                     let mut tool_output = String::new();
-                                    
+
                                     if call.function.name == "read_file" {
-                                        if let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.function.arguments) {
+                                        if let Ok(args) = serde_json::from_str::<serde_json::Value>(
+                                            &call.function.arguments,
+                                        ) {
                                             tool_output = tool_read_file(&args, &file_tracker);
                                         }
                                     } else if tool_mutates_filesystem(&call.function.name) {
                                         // Pure std::fs operations, but they change the user's files,
                                         // so they go through the same approval gate as the shell.
-                                        if let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.function.arguments) {
-                                            let summary = tool_summarize_mutation(&call.function.name, &args);
+                                        if let Ok(args) = serde_json::from_str::<serde_json::Value>(
+                                            &call.function.arguments,
+                                        ) {
+                                            let summary =
+                                                tool_summarize_mutation(&call.function.name, &args);
                                             // ACCEPTED RISK, deliberate — do not "fix" without asking.
                                             // A dispatched agent (auto_approve_tools = true) approves its
                                             // own writes, so it can change the working tree with no human
@@ -255,14 +273,30 @@ pub(crate) fn fetch_llm_response(
                                             // write and truncation guards still apply to agents, writes are
                                             // backed up, and git is the backstop. Prefer dispatching agents
                                             // for read-and-report work.
-                                            if auto_approve_tools.load(std::sync::atomic::Ordering::SeqCst) {
-                                                let _ = tx.send(sys_msg(format!("{}{}", AUTO_APPROVED, summary)));
-                                                tool_output = tool_dispatch_mutating(&call.function.name, &args, &file_tracker);
+                                            if auto_approve_tools
+                                                .load(std::sync::atomic::Ordering::SeqCst)
+                                            {
+                                                let _ = tx.send(sys_msg(format!(
+                                                    "{}{}",
+                                                    AUTO_APPROVED, summary
+                                                )));
+                                                tool_output = tool_dispatch_mutating(
+                                                    &call.function.name,
+                                                    &args,
+                                                    &file_tracker,
+                                                );
                                             } else {
-                                                let _ = tx.send(sys_msg(format!("{}{}", PERMISSION_REQUEST, summary)));
+                                                let _ = tx.send(sys_msg(format!(
+                                                    "{}{}",
+                                                    PERMISSION_REQUEST, summary
+                                                )));
                                                 if let Some(approved) = action_rx.recv().await {
                                                     tool_output = if approved {
-                                                        tool_dispatch_mutating(&call.function.name, &args, &file_tracker)
+                                                        tool_dispatch_mutating(
+                                                            &call.function.name,
+                                                            &args,
+                                                            &file_tracker,
+                                                        )
                                                     } else {
                                                         "Denied by user.".to_string()
                                                     };
@@ -272,76 +306,112 @@ pub(crate) fn fetch_llm_response(
                                             }
                                         }
                                     } else if call.function.name == "list_files" {
-                                        if let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.function.arguments) {
+                                        if let Ok(args) = serde_json::from_str::<serde_json::Value>(
+                                            &call.function.arguments,
+                                        ) {
                                             tool_output = tool_list_files(&args);
                                         }
                                     } else if call.function.name == "search_files" {
-                                        if let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.function.arguments) {
+                                        if let Ok(args) = serde_json::from_str::<serde_json::Value>(
+                                            &call.function.arguments,
+                                        ) {
                                             tool_output = tool_search_files(&args);
                                         }
                                     } else if call.function.name == "run_command" {
-                                        if let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.function.arguments)
-                                            && let Some(cmd) = args.get("command").and_then(|v| v.as_str())
+                                        if let Ok(args) = serde_json::from_str::<serde_json::Value>(
+                                            &call.function.arguments,
+                                        ) && let Some(cmd) =
+                                            args.get("command").and_then(|v| v.as_str())
                                         {
-                                            tool_output = run_command_tool(cmd, shell_policy, &auto_approve_tools, &mut action_rx, &tx).await;
+                                            tool_output = run_command_tool(
+                                                cmd,
+                                                shell_policy,
+                                                &auto_approve_tools,
+                                                &mut action_rx,
+                                                &tx,
+                                            )
+                                            .await;
                                         }
                                     } else if call.function.name == "activate_skill" {
-                                        if let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.function.arguments)
-                                            && let Some(name) = args.get("skill_name").and_then(|v| v.as_str())
+                                        if let Ok(args) = serde_json::from_str::<serde_json::Value>(
+                                            &call.function.arguments,
+                                        ) && let Some(name) =
+                                            args.get("skill_name").and_then(|v| v.as_str())
                                         {
-                                            tool_output = activate_skill_tool(name, &skills, &mut active_skills, &tx);
+                                            tool_output = activate_skill_tool(
+                                                name,
+                                                &skills,
+                                                &mut active_skills,
+                                                &tx,
+                                            );
                                         }
                                     } else if call.function.name == "deactivate_skill" {
-                                        if let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.function.arguments)
-                                            && let Some(name) = args.get("skill_name").and_then(|v| v.as_str())
+                                        if let Ok(args) = serde_json::from_str::<serde_json::Value>(
+                                            &call.function.arguments,
+                                        ) && let Some(name) =
+                                            args.get("skill_name").and_then(|v| v.as_str())
                                         {
-                                            tool_output = deactivate_skill_tool(name, &skills, &mut active_skills, &tx);
+                                            tool_output = deactivate_skill_tool(
+                                                name,
+                                                &skills,
+                                                &mut active_skills,
+                                                &tx,
+                                            );
                                         }
                                     } else if call.function.name == "dispatch_agents" {
-                                        if let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.function.arguments)
-                                            && let Some(tasks) = args.get("tasks").and_then(|v| v.as_array())
+                                        if let Ok(args) = serde_json::from_str::<serde_json::Value>(
+                                            &call.function.arguments,
+                                        ) && let Some(tasks) =
+                                            args.get("tasks").and_then(|v| v.as_array())
                                         {
-                                                let mut futures = Vec::new();
+                                            let mut futures = Vec::new();
 
-                                                // Fan-out ceiling. Extra tasks are refused and reported
-                                                // rather than queued, so the model can re-dispatch them
-                                                // deliberately instead of the cost arriving silently.
-                                                let requested = tasks.len();
-                                                let accepted = requested.min(MAX_AGENTS_PER_DISPATCH);
-                                                let refused_note = if requested > accepted {
-                                                    format!(
-                                                        "\nNOTE: {} tasks were requested but only the first {} were run \
+                                            // Fan-out ceiling. Extra tasks are refused and reported
+                                            // rather than queued, so the model can re-dispatch them
+                                            // deliberately instead of the cost arriving silently.
+                                            let requested = tasks.len();
+                                            let accepted = requested.min(MAX_AGENTS_PER_DISPATCH);
+                                            let refused_note = if requested > accepted {
+                                                format!(
+                                                    "\nNOTE: {} tasks were requested but only the first {} were run \
                                                          ({} is the per-call limit). The remaining {} were NOT started — \
                                                          dispatch them in another call if they are still needed.\n\n",
-                                                        requested, accepted, MAX_AGENTS_PER_DISPATCH, requested - accepted
-                                                    )
-                                                } else {
-                                                    String::new()
-                                                };
-                                                let _ = tx.send(sys_msg(format!("Spawning {} background agents...", accepted)));
+                                                    requested,
+                                                    accepted,
+                                                    MAX_AGENTS_PER_DISPATCH,
+                                                    requested - accepted
+                                                )
+                                            } else {
+                                                String::new()
+                                            };
+                                            let _ = tx.send(sys_msg(format!(
+                                                "Spawning {} background agents...",
+                                                accepted
+                                            )));
 
-                                                for task in tasks.iter().take(accepted) {
-                                                    if let Some(task_str) = task.as_str() {
-                                                        let prompt = task_str.to_string();
-                                                        let key = api_key.clone();
-                                                        let skills_clone = skills.clone();
-                                                        let active_skills_clone = active_skills.clone();
-                                                        let shell = dispatched_agent_policy(shell_policy);
-                                                        let ft = file_tracker.clone();
-                                                        let child_depth = depth.saturating_add(1);
+                                            for task in tasks.iter().take(accepted) {
+                                                if let Some(task_str) = task.as_str() {
+                                                    let prompt = task_str.to_string();
+                                                    let key = api_key.clone();
+                                                    let skills_clone = skills.clone();
+                                                    let active_skills_clone = active_skills.clone();
+                                                    let shell =
+                                                        dispatched_agent_policy(shell_policy);
+                                                    let ft = file_tracker.clone();
+                                                    let child_depth = depth.saturating_add(1);
 
-                                                        futures.push(tokio::spawn(async move {
+                                                    futures.push(tokio::spawn(async move {
                                                             let (dummy_tx, mut dummy_rx) = mpsc::unbounded_channel();
-                                                            let (_dummy_action_tx, dummy_action_rx) = mpsc::unbounded_channel();
-                                                            
+                                let (_dummy_action_tx, dummy_action_rx) = mpsc::unbounded_channel();
+
                                                             let history = vec![ChatMessage {
                                                                 role: "user".to_string(),
                                                                 content: Some(prompt.clone()),
                                                                 tool_calls: None,
                                                                 tool_call_id: None,
                                                                 name: None,
-                                                            }];
-                                                            
+                                }];
+
                                                             // auto_approve_tools = true: nothing here can
                                                             // prompt a human. That is exactly why `shell`
                                                             // above is NoShell — see dispatched_agent_policy.
@@ -390,23 +460,23 @@ pub(crate) fn fetch_llm_response(
                                                             };
                                                             (prompt, result)
                                                         }));
-                                                    }
                                                 }
-                                                
-                                                let results = futures::future::join_all(futures).await;
-                                                let mut combined_output = refused_note;
-                                                for (i, res) in results.into_iter().enumerate() {
-                                                    match res {
+                                            }
+
+                                            let results = futures::future::join_all(futures).await;
+                                            let mut combined_output = refused_note;
+                                            for (i, res) in results.into_iter().enumerate() {
+                                                match res {
                                                         Ok((task, out)) => combined_output.push_str(&format!("Agent {} (Task: '{}')\nOutput:\n{}\n\n", i + 1, task, out)),
                                                         Err(e) => combined_output.push_str(&format!("Agent {} failed to spawn: {}\n\n", i + 1, e)),
                                                     }
-                                                }
-                                                tool_output = combined_output;
+                                            }
+                                            tool_output = combined_output;
                                         }
                                     } else {
                                         tool_output = "Unknown tool".to_string();
                                     }
-                                    
+
                                     // Truncate huge outputs to save context window. The note says how to
                                     // get less output rather than just that there was too much, because
                                     // the alternative a model reaches for on its own — piping through
@@ -429,7 +499,7 @@ pub(crate) fn fetch_llm_response(
                                         tool_call_id: Some(call.id.clone()),
                                         name: Some(call.function.name.clone()),
                                     };
-                                    
+
                                     let _ = tx.send(tool_msg.clone());
                                     current_history.push(tool_msg);
                                 }
@@ -438,23 +508,23 @@ pub(crate) fn fetch_llm_response(
                             }
                             // Normal response finish. DONE is sent by the drop guard.
                             return;
+                        }
+                        let _ = tx.send(sys_msg("Error parsing JSON response".to_string()));
+                    } else {
+                        let status = response.status();
+                        let text = response.text().await.unwrap_or_default();
+                        let _ = tx.send(sys_msg(format!("API Error: {} - {}", status, text)));
                     }
-                    let _ = tx.send(sys_msg("Error parsing JSON response".to_string()));
-                } else {
-                    let status = response.status();
-                    let text = response.text().await.unwrap_or_default();
-                    let _ = tx.send(sys_msg(format!("API Error: {} - {}", status, text)));
+                }
+                Err(e) => {
+                    let _ = tx.send(sys_msg(format!("Network Request Failed: {}", e)));
                 }
             }
-            Err(e) => {
-                let _ = tx.send(sys_msg(format!("Network Request Failed: {}", e)));
-            }
+
+            // If we hit an error or finish without tools, break the loop.
+            // DONE is sent by the drop guard.
+            break;
         }
-        
-        // If we hit an error or finish without tools, break the loop.
-        // DONE is sent by the drop guard.
-        break;
-    }
     })
 }
 
@@ -495,11 +565,26 @@ mod signal_protocol_tests {
     /// change to a shared constant, or to how a site formats it, fails here.
     #[test]
     fn agent_emits_exactly_these_protocol_constructs() {
-        assert_eq!(format!("{}{}", PERMISSION_REQUEST, "write_file"), "PERMISSION_REQUEST: write_file");
-        assert_eq!(format!("{}{}", AUTO_APPROVED, "run_command"), "AUTO_APPROVED: run_command");
-        assert_eq!(format!("{}{}", BLOCKED, "run_command"), "BLOCKED: run_command");
-        assert_eq!(format!("{}{}", SKILL_ACTIVATE, "clean-code"), "SKILL_ACTIVATE: clean-code");
-        assert_eq!(format!("{}{}", SKILL_DEACTIVATE, "clean-code"), "SKILL_DEACTIVATE: clean-code");
+        assert_eq!(
+            format!("{}{}", PERMISSION_REQUEST, "write_file"),
+            "PERMISSION_REQUEST: write_file"
+        );
+        assert_eq!(
+            format!("{}{}", AUTO_APPROVED, "run_command"),
+            "AUTO_APPROVED: run_command"
+        );
+        assert_eq!(
+            format!("{}{}", BLOCKED, "run_command"),
+            "BLOCKED: run_command"
+        );
+        assert_eq!(
+            format!("{}{}", SKILL_ACTIVATE, "clean-code"),
+            "SKILL_ACTIVATE: clean-code"
+        );
+        assert_eq!(
+            format!("{}{}", SKILL_DEACTIVATE, "clean-code"),
+            "SKILL_DEACTIVATE: clean-code"
+        );
     }
 
     /// The UI must still recognize the exact messages the agent sends, using

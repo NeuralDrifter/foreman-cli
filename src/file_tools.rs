@@ -14,7 +14,10 @@ pub(crate) fn tool_list_files(args: &serde_json::Value) -> String {
     let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
         return "Error: 'path' is required".to_string();
     };
-    let recursive = args.get("recursive").and_then(|v| v.as_bool()).unwrap_or(false);
+    let recursive = args
+        .get("recursive")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     let mut out = String::new();
     let mut count = 0usize;
@@ -41,7 +44,10 @@ pub(crate) fn tool_list_files(args: &serde_json::Value) -> String {
             let suffix = if is_dir {
                 "\\".to_string()
             } else {
-                format!(" ({} bytes)", entry.metadata().map(|m| m.len()).unwrap_or(0))
+                format!(
+                    " ({} bytes)",
+                    entry.metadata().map(|m| m.len()).unwrap_or(0)
+                )
             };
             out.push_str(&format!("{}{}\n", p.display(), suffix));
             count += 1;
@@ -84,8 +90,15 @@ pub(crate) fn search_needles(args: &serde_json::Value) -> Vec<String> {
 
 /// Append this file's matching lines to `out`; true means the result limit was
 /// hit and the caller should stop walking.
-fn search_in_file(p: &std::path::Path, needles: &[String], out: &mut String, hits: &mut usize) -> bool {
-    let Ok(content) = std::fs::read_to_string(p) else { return false };
+fn search_in_file(
+    p: &std::path::Path,
+    needles: &[String],
+    out: &mut String,
+    hits: &mut usize,
+) -> bool {
+    let Ok(content) = std::fs::read_to_string(p) else {
+        return false;
+    };
     for (i, line) in content.lines().enumerate() {
         let lowered = line.to_lowercase();
         if needles.iter().any(|n| lowered.contains(n)) {
@@ -102,7 +115,8 @@ fn search_in_file(p: &std::path::Path, needles: &[String], out: &mut String, hit
 pub(crate) fn tool_search_files(args: &serde_json::Value) -> String {
     let needles = search_needles(args);
     if needles.is_empty() {
-        return "Error: 'pattern' is required (a string, or an array of strings to find any of)".to_string();
+        return "Error: 'pattern' is required (a string, or an array of strings to find any of)"
+            .to_string();
     }
     let root = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
     let extension = args.get("extension").and_then(|v| v.as_str());
@@ -127,19 +141,28 @@ pub(crate) fn tool_search_files(args: &serde_json::Value) -> String {
     } else {
         let mut stack = vec![root_path];
         'walk: while let Some(dir) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
             for entry in entries.flatten() {
                 let p = entry.path();
                 if p.is_dir() {
                     let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                    if !matches!(name, ".git" | "target" | "node_modules" | ".venv" | "dist" | "build") {
+                    if !matches!(
+                        name,
+                        ".git" | "target" | "node_modules" | ".venv" | "dist" | "build"
+                    ) {
                         stack.push(p);
                     }
                     continue;
                 }
                 if let Some(ext) = extension {
                     let want = ext.trim_start_matches('.').to_lowercase();
-                    let got = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+                    let got = p
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_lowercase();
                     if want != got {
                         continue;
                     }
@@ -153,7 +176,10 @@ pub(crate) fn tool_search_files(args: &serde_json::Value) -> String {
     }
 
     if truncated {
-        out.push_str(&format!("...[truncated at {} matches]\n", MAX_SEARCH_RESULTS));
+        out.push_str(&format!(
+            "...[truncated at {} matches]\n",
+            MAX_SEARCH_RESULTS
+        ));
         return out;
     }
     if hits == 0 {
@@ -165,7 +191,12 @@ pub(crate) fn tool_search_files(args: &serde_json::Value) -> String {
         } else {
             ""
         };
-        format!("No matches for [{}] under '{}'.{}", needles.join(", "), root, pipe_hint)
+        format!(
+            "No matches for [{}] under '{}'.{}",
+            needles.join(", "),
+            root,
+            pipe_hint
+        )
     } else {
         out
     }
@@ -179,7 +210,10 @@ pub(crate) fn tool_search_files(args: &serde_json::Value) -> String {
 /// this function by the the agent loop, so claiming those lines were read would
 /// let a whole-file write proceed on a partial view. Hence `note_read` is called
 /// only when the produced output is within the limit.
-pub(crate) fn tool_read_file(args: &serde_json::Value, tracker: &std::sync::Arc<std::sync::Mutex<FileTracker>>) -> String {
+pub(crate) fn tool_read_file(
+    args: &serde_json::Value,
+    tracker: &std::sync::Arc<std::sync::Mutex<FileTracker>>,
+) -> String {
     let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
         return "Error: 'path' is required".to_string();
     };
@@ -187,7 +221,10 @@ pub(crate) fn tool_read_file(args: &serde_json::Value, tracker: &std::sync::Arc<
     match std::fs::read_to_string(path) {
         Ok(content) => {
             let start_line = args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
-            let end_line = args.get("end_line").and_then(|v| v.as_u64()).unwrap_or(usize::MAX as u64) as usize;
+            let end_line = args
+                .get("end_line")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(usize::MAX as u64) as usize;
 
             let lines: Vec<&str> = content.lines().collect();
             let total_lines = lines.len();
@@ -201,7 +238,14 @@ pub(crate) fn tool_read_file(args: &serde_json::Value, tracker: &std::sync::Arc<
                 }
             }
 
-            let mut tool_output = format!("File: {} ({} lines total)\nShowing lines {} to {}:\n{}", path, total_lines, start_idx + 1, end_idx, chunk_output);
+            let mut tool_output = format!(
+                "File: {} ({} lines total)\nShowing lines {} to {}:\n{}",
+                path,
+                total_lines,
+                start_idx + 1,
+                end_idx,
+                chunk_output
+            );
 
             // Only count lines that actually reached the model. Output over the
             // limit is truncated below, so claiming those lines were read would
@@ -331,7 +375,12 @@ impl FileTracker {
     }
 
     /// Shared preconditions for altering an existing file.
-    pub(crate) fn check_seen(&self, path: &str, current: &str, whole_file: bool) -> Result<(), String> {
+    pub(crate) fn check_seen(
+        &self,
+        path: &str,
+        current: &str,
+        whole_file: bool,
+    ) -> Result<(), String> {
         let Some(rec) = self.reads.get(&tracker_key(path)) else {
             return Err(format!(
                 "REFUSED: '{}' has not been read in this session, so it cannot be altered yet. \
@@ -349,7 +398,11 @@ impl FileTracker {
         if whole_file {
             let gaps = missing_ranges(rec);
             if !gaps.is_empty() {
-                let shown: Vec<String> = gaps.iter().take(6).map(|(s, e)| format!("{}-{}", s, e)).collect();
+                let shown: Vec<String> = gaps
+                    .iter()
+                    .take(6)
+                    .map(|(s, e)| format!("{}-{}", s, e))
+                    .collect();
                 return Err(format!(
                     "REFUSED: replacing all of '{}' requires having read all {} of its lines, and these are unread: {}{}. \
                      Either read the missing ranges first, or make a targeted change with edit_file instead — \
@@ -369,7 +422,13 @@ impl FileTracker {
     /// current AND lines start..=end must have been read this session. Exists
     /// for the line-range tools, where a number given blind cuts the wrong
     /// code without anything looking amiss.
-    pub(crate) fn check_range_seen(&self, path: &str, current: &str, start: usize, end: usize) -> Result<(), String> {
+    pub(crate) fn check_range_seen(
+        &self,
+        path: &str,
+        current: &str,
+        start: usize,
+        end: usize,
+    ) -> Result<(), String> {
         self.check_seen(path, current, false)?;
         let rec = self.reads.get(&tracker_key(path)).unwrap();
         // Covered ranges are merged, so containment in a single interval is the
@@ -419,7 +478,11 @@ pub(crate) fn looks_truncated(old: &str, new: &str) -> Option<String> {
     if lost_lines >= SHRINK_REFUSE_LINES || lost_ratio >= SHRINK_REFUSE_RATIO {
         return Some(format!(
             "it would shrink the file from {} lines ({} bytes) to {} lines ({} bytes), losing {} lines",
-            old_lines, old.len(), new_lines, new.len(), lost_lines
+            old_lines,
+            old.len(),
+            new_lines,
+            new.len(),
+            lost_lines
         ));
     }
 
@@ -438,7 +501,7 @@ pub(crate) fn looks_truncated(old: &str, new: &str) -> Option<String> {
 /// Copy current content aside before a mutation. Best effort: a failed backup
 /// must not block the edit, but it is reported.
 fn backup_file(path: &str, content: &str) -> Option<std::path::PathBuf> {
-    let dir = dirs::home_dir()?.join(".fugue").join("backups");
+    let dir = crate::app_paths::data_subdirectory("backups")?;
     std::fs::create_dir_all(&dir).ok()?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -462,7 +525,10 @@ fn backup_and_note(path: &str, content: &str) -> String {
     }
 }
 
-pub(crate) fn tool_write_file(args: &serde_json::Value, tracker: &std::sync::Arc<std::sync::Mutex<FileTracker>>) -> String {
+pub(crate) fn tool_write_file(
+    args: &serde_json::Value,
+    tracker: &std::sync::Arc<std::sync::Mutex<FileTracker>>,
+) -> String {
     let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
         return "Error: 'path' is required".to_string();
     };
@@ -513,14 +579,21 @@ pub(crate) fn parse_edits(args: &serde_json::Value) -> Result<Vec<(String, Strin
         let mut out = Vec::with_capacity(arr.len());
         for (i, e) in arr.iter().enumerate() {
             let Some(old) = e.get("old_string").and_then(|v| v.as_str()) else {
-                return Err(format!("edit {} of {} is missing 'old_string'.", i + 1, arr.len()));
+                return Err(format!(
+                    "edit {} of {} is missing 'old_string'.",
+                    i + 1,
+                    arr.len()
+                ));
             };
             let new = e.get("new_string").and_then(|v| v.as_str()).unwrap_or("");
             out.push((old.to_string(), new.to_string()));
         }
         Ok(out)
     } else if let Some(old) = args.get("old_string").and_then(|v| v.as_str()) {
-        let new = args.get("new_string").and_then(|v| v.as_str()).unwrap_or("");
+        let new = args
+            .get("new_string")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         Ok(vec![(old.to_string(), new.to_string())])
     } else {
         Err("'old_string' (or an 'edits' array) is required.".to_string())
@@ -565,14 +638,20 @@ fn matches_but_for_whitespace(buf: &str, old: &str) -> bool {
     if window > lines.len() {
         return false;
     }
-    (0..=lines.len() - window).any(|i| same_ignoring_whitespace(&lines[i..i + window].join("\n"), old))
+    (0..=lines.len() - window)
+        .any(|i| same_ignoring_whitespace(&lines[i..i + window].join("\n"), old))
 }
 
 /// Longest prefix of `old` (in bytes, always on a char boundary) that appears
 /// anywhere in `buf`. Substring-ness of prefixes is monotonic — if a prefix is
 /// absent, every longer prefix is too — so binary search over the length works.
 fn longest_found_prefix(buf: &str, old: &str) -> usize {
-    let ends: Vec<usize> = old.char_indices().skip(1).map(|(i, _)| i).chain([old.len()]).collect();
+    let ends: Vec<usize> = old
+        .char_indices()
+        .skip(1)
+        .map(|(i, _)| i)
+        .chain([old.len()])
+        .collect();
     let mut best = 0usize;
     let (mut lo, mut hi) = (0isize, ends.len() as isize - 1);
     while lo <= hi {
@@ -603,7 +682,9 @@ fn divergence_hint(buf: &str, old: &str) -> String {
         return String::new();
     }
     let prefix = &old[..plen];
-    let Some(pos) = buf.find(prefix) else { return String::new() };
+    let Some(pos) = buf.find(prefix) else {
+        return String::new();
+    };
     let tail_start = prefix
         .char_indices()
         .rev()
@@ -629,7 +710,10 @@ fn divergence_hint(buf: &str, old: &str) -> String {
 /// All-or-nothing matters more in a batch than in a single edit: a partially
 /// applied batch would leave the file in a state neither the model nor the user
 /// asked for, and the model would have to work out which half landed.
-pub(crate) fn apply_replacements(content: &str, edits: &[(String, String)]) -> Result<(String, usize), String> {
+pub(crate) fn apply_replacements(
+    content: &str,
+    edits: &[(String, String)],
+) -> Result<(String, usize), String> {
     let mut buf = content.to_string();
     let mut retargeted = 0usize;
 
@@ -682,7 +766,7 @@ pub(crate) fn apply_replacements(content: &str, edits: &[(String, String)]) -> R
                     "'old_string' appears {} times{}, so the intended location is ambiguous. Nothing was written. \
                      Extend the snippet with surrounding lines until it identifies exactly one place.",
                     n, where_
-                ))
+                ));
             }
         };
 
@@ -694,7 +778,10 @@ pub(crate) fn apply_replacements(content: &str, edits: &[(String, String)]) -> R
     Ok((buf, retargeted))
 }
 
-pub(crate) fn tool_edit_file(args: &serde_json::Value, tracker: &std::sync::Arc<std::sync::Mutex<FileTracker>>) -> String {
+pub(crate) fn tool_edit_file(
+    args: &serde_json::Value,
+    tracker: &std::sync::Arc<std::sync::Mutex<FileTracker>>,
+) -> String {
     let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
         return "Error: 'path' is required".to_string();
     };
@@ -717,7 +804,12 @@ pub(crate) fn tool_edit_file(args: &serde_json::Value, tracker: &std::sync::Arc<
 
     let (updated, retargeted) = match apply_replacements(&current, &edits) {
         Ok(u) => u,
-        Err(e) => return format!("REFUSED in '{}': {} No part of the batch was applied.", path, e),
+        Err(e) => {
+            return format!(
+                "REFUSED in '{}': {} No part of the batch was applied.",
+                path, e
+            );
+        }
     };
     let note = backup_and_note(path, &current);
 
@@ -738,7 +830,11 @@ pub(crate) fn tool_edit_file(args: &serde_json::Value, tracker: &std::sync::Arc<
                      they were matched against the file's own convention. Something has probably rewritten \
                      this file through the shell — prefer read_file/write_file/edit_file for source files.",
                     retargeted,
-                    if current.contains("\r\n") { "CRLF" } else { "LF" }
+                    if current.contains("\r\n") {
+                        "CRLF"
+                    } else {
+                        "LF"
+                    }
                 )
             } else {
                 String::new()
@@ -808,7 +904,11 @@ fn normalisation_note(original: &str) -> &'static str {
 /// Parse `start_line`/`end_line` (1-based, inclusive) and validate them against
 /// the file's real extent, which the error states so the model can correct
 /// without another probing round.
-fn parse_line_range(args: &serde_json::Value, line_count: usize, path: &str) -> Result<(usize, usize), String> {
+fn parse_line_range(
+    args: &serde_json::Value,
+    line_count: usize,
+    path: &str,
+) -> Result<(usize, usize), String> {
     let start = args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
     let end = args.get("end_line").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
     if start < 1 || end < start || end > line_count {
@@ -821,7 +921,10 @@ fn parse_line_range(args: &serde_json::Value, line_count: usize, path: &str) -> 
     Ok((start, end))
 }
 
-pub(crate) fn tool_copy_lines(args: &serde_json::Value, tracker: &std::sync::Arc<std::sync::Mutex<FileTracker>>) -> String {
+pub(crate) fn tool_copy_lines(
+    args: &serde_json::Value,
+    tracker: &std::sync::Arc<std::sync::Mutex<FileTracker>>,
+) -> String {
     let (Some(source), Some(dest)) = (
         args.get("source").and_then(|v| v.as_str()),
         args.get("dest").and_then(|v| v.as_str()),
@@ -872,7 +975,11 @@ pub(crate) fn tool_copy_lines(args: &serde_json::Value, tracker: &std::sync::Arc
             split_file_lines(old)
         }
         // A new destination inherits the source's conventions.
-        None => FileLines { lines: Vec::new(), crlf: src.crlf, trailing_newline: true },
+        None => FileLines {
+            lines: Vec::new(),
+            crlf: src.crlf,
+            trailing_newline: true,
+        },
     };
 
     let explicit_dest_line = args.get("dest_line").and_then(|v| v.as_u64());
@@ -883,7 +990,9 @@ pub(crate) fn tool_copy_lines(args: &serde_json::Value, tracker: &std::sync::Arc
                 return format!(
                     "Error: dest_line {} is out of range for '{}', which has {} lines. It is 1-based and \
                      the block is inserted BEFORE that line; omit dest_line to append at the end.",
-                    n, dest, out_file.lines.len()
+                    n,
+                    dest,
+                    out_file.lines.len()
                 );
             }
             n - 1
@@ -895,8 +1004,8 @@ pub(crate) fn tool_copy_lines(args: &serde_json::Value, tracker: &std::sync::Arc
     // leaving a seam the caller has to notice and repair after every single
     // move. An explicit dest_line is an exact instruction, so it is never
     // padded — that would shift the position the caller chose.
-    let separated = explicit_dest_line.is_none()
-        && out_file.lines.last().is_some_and(|l| !l.trim().is_empty());
+    let separated =
+        explicit_dest_line.is_none() && out_file.lines.last().is_some_and(|l| !l.trim().is_empty());
     if separated {
         out_file.lines.push(String::new());
         insert_at += 1;
@@ -922,16 +1031,26 @@ pub(crate) fn tool_copy_lines(args: &serde_json::Value, tracker: &std::sync::Arc
                 dest,
                 insert_at + 1,
                 out_file.lines.len(),
-                if separated { " A blank line was added to separate it from the preceding content." } else { "" },
+                if separated {
+                    " A blank line was added to separate it from the preceding content."
+                } else {
+                    ""
+                },
                 note,
-                dest_existing.as_deref().map(normalisation_note).unwrap_or("")
+                dest_existing
+                    .as_deref()
+                    .map(normalisation_note)
+                    .unwrap_or("")
             )
         }
         Err(e) => format!("Error writing '{}': {}", dest, e),
     }
 }
 
-pub(crate) fn tool_delete_lines(args: &serde_json::Value, tracker: &std::sync::Arc<std::sync::Mutex<FileTracker>>) -> String {
+pub(crate) fn tool_delete_lines(
+    args: &serde_json::Value,
+    tracker: &std::sync::Arc<std::sync::Mutex<FileTracker>>,
+) -> String {
     let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
         return "Error: 'path' is required".to_string();
     };
@@ -1008,7 +1127,12 @@ pub(crate) fn tool_create_directory(args: &serde_json::Value) -> String {
 pub(crate) fn tool_mutates_filesystem(name: &str) -> bool {
     matches!(
         name,
-        "write_file" | "edit_file" | "copy_lines" | "delete_lines" | "move_path" | "create_directory"
+        "write_file"
+            | "edit_file"
+            | "copy_lines"
+            | "delete_lines"
+            | "move_path"
+            | "create_directory"
     )
 }
 
@@ -1038,21 +1162,29 @@ pub(crate) fn tool_summarize_mutation(name: &str, args: &serde_json::Value) -> S
         "write_file" => format!(
             "write_file: {} ({} bytes, WHOLE FILE)",
             args.get("path").and_then(|v| v.as_str()).unwrap_or("?"),
-            args.get("content").and_then(|v| v.as_str()).map(|c| c.len()).unwrap_or(0)
+            args.get("content")
+                .and_then(|v| v.as_str())
+                .map(|c| c.len())
+                .unwrap_or(0)
         ),
         "edit_file" => {
             let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("?");
             match parse_edits(args) {
                 Ok(edits) if edits.len() == 1 => format!(
                     "edit_file: {} (replace {} bytes with {} bytes)",
-                    path, edits[0].0.len(), edits[0].1.len()
+                    path,
+                    edits[0].0.len(),
+                    edits[0].1.len()
                 ),
                 Ok(edits) => {
                     let old: usize = edits.iter().map(|(o, _)| o.len()).sum();
                     let new: usize = edits.iter().map(|(_, n)| n.len()).sum();
                     format!(
                         "edit_file: {} ({} edits, replace {} bytes with {} bytes)",
-                        path, edits.len(), old, new
+                        path,
+                        edits.len(),
+                        old,
+                        new
                     )
                 }
                 Err(e) => format!("edit_file: {} (malformed: {})", path, e),
@@ -1095,11 +1227,18 @@ mod line_range_tests {
 
     /// Write a file, then mark it fully read in the tracker — the state a model
     /// is in after an honest read_file.
-    fn write_and_read(dir: &std::path::Path, name: &str, content: &str, t: &std::sync::Arc<std::sync::Mutex<FileTracker>>) -> String {
+    fn write_and_read(
+        dir: &std::path::Path,
+        name: &str,
+        content: &str,
+        t: &std::sync::Arc<std::sync::Mutex<FileTracker>>,
+    ) -> String {
         let p = dir.join(name);
         std::fs::write(&p, content).unwrap();
         let path = p.to_string_lossy().to_string();
-        t.lock().unwrap().note_read(&path, content, 1, content.lines().count().max(1));
+        t.lock()
+            .unwrap()
+            .note_read(&path, content, 1, content.lines().count().max(1));
         path
     }
 
@@ -1112,9 +1251,14 @@ mod line_range_tests {
 
     #[test]
     fn a_block_moves_between_files_without_being_retyped() {
-        let dir = temp("fugue_lines_move_test");
+        let dir = temp("foreman_cli_lines_move_test");
         let t = arc_tracker();
-        let src = write_and_read(&dir, "src.rs", "line one\nline two\nline three\nline four\nline five\n", &t);
+        let src = write_and_read(
+            &dir,
+            "src.rs",
+            "line one\nline two\nline three\nline four\nline five\n",
+            &t,
+        );
         let dest = dir.join("dest.rs").to_string_lossy().to_string();
 
         let out = tool_copy_lines(
@@ -1122,19 +1266,31 @@ mod line_range_tests {
             &t,
         );
         assert!(out.starts_with("Copied"), "{out}");
-        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "line two\nline three\nline four\n");
+        assert_eq!(
+            std::fs::read_to_string(&dest).unwrap(),
+            "line two\nline three\nline four\n"
+        );
 
-        let out = tool_delete_lines(&serde_json::json!({"path": src, "start_line": 2, "end_line": 4}), &t);
+        let out = tool_delete_lines(
+            &serde_json::json!({"path": src, "start_line": 2, "end_line": 4}),
+            &t,
+        );
         assert!(out.starts_with("Deleted"), "{out}");
-        assert!(out.contains("backed up"), "deletion must be recoverable: {out}");
-        assert_eq!(std::fs::read_to_string(&src).unwrap(), "line one\nline five\n");
+        assert!(
+            out.contains("backed up"),
+            "deletion must be recoverable: {out}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&src).unwrap(),
+            "line one\nline five\n"
+        );
     }
 
     /// The copied block adopts the destination's line-ending convention, so a
     /// move between an LF file and a CRLF file cannot produce a mixed file.
     #[test]
     fn copied_lines_adopt_the_destinations_line_endings() {
-        let dir = temp("fugue_lines_crlf_test");
+        let dir = temp("foreman_cli_lines_crlf_test");
         let t = arc_tracker();
         let src = write_and_read(&dir, "src.rs", "alpha\nbeta\n", &t);
         let dest = write_and_read(&dir, "dest.rs", "one\r\ntwo\r\n", &t);
@@ -1144,18 +1300,24 @@ mod line_range_tests {
             &t,
         );
         assert!(out.starts_with("Copied"), "{out}");
-        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "one\r\nalpha\r\nbeta\r\ntwo\r\n");
+        assert_eq!(
+            std::fs::read_to_string(&dest).unwrap(),
+            "one\r\nalpha\r\nbeta\r\ntwo\r\n"
+        );
     }
 
     /// Deleting from a CRLF file keeps it CRLF — the drift that once made every
     /// subsequent exact-match edit fail invisibly.
     #[test]
     fn deletion_preserves_the_files_line_endings() {
-        let dir = temp("fugue_lines_delete_crlf_test");
+        let dir = temp("foreman_cli_lines_delete_crlf_test");
         let t = arc_tracker();
         let p = write_and_read(&dir, "f.rs", "a\r\nb\r\nc\r\nd\r\n", &t);
 
-        let out = tool_delete_lines(&serde_json::json!({"path": p, "start_line": 2, "end_line": 3}), &t);
+        let out = tool_delete_lines(
+            &serde_json::json!({"path": p, "start_line": 2, "end_line": 3}),
+            &t,
+        );
         assert!(out.starts_with("Deleted"), "{out}");
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "a\r\nd\r\n");
     }
@@ -1164,7 +1326,7 @@ mod line_range_tests {
     /// deleted. Line numbers given blind move the wrong code silently.
     #[test]
     fn an_unread_range_cannot_be_relocated() {
-        let dir = temp("fugue_lines_unread_test");
+        let dir = temp("foreman_cli_lines_unread_test");
         let t = arc_tracker();
         let p = dir.join("f.rs");
         std::fs::write(&p, "a\nb\nc\n").unwrap();
@@ -1180,7 +1342,10 @@ mod line_range_tests {
         assert!(out.starts_with("REFUSED"), "{out}");
         assert!(out.contains("read"), "must say how to proceed: {out}");
 
-        let out = tool_delete_lines(&serde_json::json!({"path": path, "start_line": 2, "end_line": 3}), &t);
+        let out = tool_delete_lines(
+            &serde_json::json!({"path": path, "start_line": 2, "end_line": 3}),
+            &t,
+        );
         assert!(out.starts_with("REFUSED"), "{out}");
     }
 
@@ -1188,19 +1353,22 @@ mod line_range_tests {
     /// changed since the read would cut the wrong lines.
     #[test]
     fn a_stale_view_refuses_line_operations() {
-        let dir = temp("fugue_lines_stale_test");
+        let dir = temp("foreman_cli_lines_stale_test");
         let t = arc_tracker();
         let p = write_and_read(&dir, "f.rs", "a\nb\nc\n", &t);
         std::fs::write(&p, "a\nCHANGED\nc\n").unwrap();
 
-        let out = tool_delete_lines(&serde_json::json!({"path": p, "start_line": 2, "end_line": 2}), &t);
+        let out = tool_delete_lines(
+            &serde_json::json!({"path": p, "start_line": 2, "end_line": 2}),
+            &t,
+        );
         assert!(out.starts_with("REFUSED"), "{out}");
         assert!(out.contains("stale") || out.contains("changed"), "{out}");
     }
 
     #[test]
     fn nonsense_ranges_are_refused_with_the_files_real_extent() {
-        let dir = temp("fugue_lines_range_test");
+        let dir = temp("foreman_cli_lines_range_test");
         let t = arc_tracker();
         let p = write_and_read(&dir, "f.rs", "a\nb\nc\n", &t);
         let dest = dir.join("d.rs").to_string_lossy().to_string();
@@ -1212,7 +1380,10 @@ mod line_range_tests {
         ] {
             let out = tool_copy_lines(&bad, &t);
             assert!(out.starts_with("Error"), "{out}");
-            assert!(out.contains("3 lines"), "must state the file's real extent: {out}");
+            assert!(
+                out.contains("3 lines"),
+                "must state the file's real extent: {out}"
+            );
         }
     }
 
@@ -1225,7 +1396,7 @@ mod line_range_tests {
     /// lines. Duplicating inside one file is edit_file's job.
     #[test]
     fn copying_a_block_into_its_own_file_is_refused() {
-        let dir = temp("fugue_lines_selfcopy_test");
+        let dir = temp("foreman_cli_lines_selfcopy_test");
         let t = arc_tracker();
         let p = write_and_read(&dir, "f.rs", "a\nb\nc\n", &t);
 
@@ -1235,13 +1406,17 @@ mod line_range_tests {
         );
         assert!(out.starts_with("Error"), "{out}");
         assert!(out.contains("same file"), "must name the reason: {out}");
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), "a\nb\nc\n", "nothing written");
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            "a\nb\nc\n",
+            "nothing written"
+        );
     }
 
     /// The same file named two ways is still the same file.
     #[test]
     fn self_copy_is_caught_through_a_different_spelling() {
-        let dir = temp("fugue_lines_selfcopy_alias_test");
+        let dir = temp("foreman_cli_lines_selfcopy_alias_test");
         let t = arc_tracker();
         let p = write_and_read(&dir, "f.rs", "a\nb\n", &t);
         let alias = dir.join(".").join("f.rs").to_string_lossy().to_string();
@@ -1264,14 +1439,23 @@ mod line_range_tests {
 
     #[test]
     fn normalising_a_file_of_both_conventions_is_disclosed() {
-        let dir = temp("fugue_lines_bothconv_test");
+        let dir = temp("foreman_cli_lines_bothconv_test");
         let t = arc_tracker();
         let p = write_and_read(&dir, "f.rs", "a\r\nb\nc\r\nd\r\n", &t);
-        assert!(!p.contains(NORMALISE_NOTE), "path must not satisfy the assertion: {p}");
+        assert!(
+            !p.contains(NORMALISE_NOTE),
+            "path must not satisfy the assertion: {p}"
+        );
 
-        let out = tool_delete_lines(&serde_json::json!({"path": p, "start_line": 2, "end_line": 2}), &t);
+        let out = tool_delete_lines(
+            &serde_json::json!({"path": p, "start_line": 2, "end_line": 2}),
+            &t,
+        );
         assert!(out.starts_with("Deleted"), "{out}");
-        assert!(out.contains(NORMALISE_NOTE), "must disclose the whole-file normalisation: {out}");
+        assert!(
+            out.contains(NORMALISE_NOTE),
+            "must disclose the whole-file normalisation: {out}"
+        );
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "a\r\nc\r\nd\r\n");
     }
 
@@ -1279,12 +1463,18 @@ mod line_range_tests {
     /// warning stays meaningful.
     #[test]
     fn a_consistent_file_gets_no_normalisation_note() {
-        let dir = temp("fugue_lines_uniform_test");
+        let dir = temp("foreman_cli_lines_uniform_test");
         let t = arc_tracker();
         let p = write_and_read(&dir, "f.rs", "a\r\nb\r\nc\r\n", &t);
 
-        let out = tool_delete_lines(&serde_json::json!({"path": p, "start_line": 2, "end_line": 2}), &t);
-        assert!(!out.contains(NORMALISE_NOTE), "no note when there is nothing to disclose: {out}");
+        let out = tool_delete_lines(
+            &serde_json::json!({"path": p, "start_line": 2, "end_line": 2}),
+            &t,
+        );
+        assert!(
+            !out.contains(NORMALISE_NOTE),
+            "no note when there is nothing to disclose: {out}"
+        );
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "a\r\nc\r\n");
     }
 
@@ -1294,7 +1484,7 @@ mod line_range_tests {
     /// seam — six for six, every one of them noticed and fixed by hand.
     #[test]
     fn an_appended_block_is_separated_from_what_it_follows() {
-        let dir = temp("fugue_lines_seam_test");
+        let dir = temp("foreman_cli_lines_seam_test");
         let t = arc_tracker();
         let src = write_and_read(&dir, "src.rs", "fn moved() {}\n", &t);
         let dest = write_and_read(&dir, "dest.rs", "fn existing() {}\n", &t);
@@ -1309,14 +1499,17 @@ mod line_range_tests {
             "fn existing() {}\n\nfn moved() {}\n",
             "one blank line between the old tail and the new block"
         );
-        assert!(out.contains("blank line"), "the added separator must be stated: {out}");
+        assert!(
+            out.contains("blank line"),
+            "the added separator must be stated: {out}"
+        );
     }
 
     /// ...but not a second one when the file already ends blank, and not at the
     /// top of a file that had no content to separate from.
     #[test]
     fn no_separator_is_added_where_there_is_nothing_to_separate() {
-        let dir = temp("fugue_lines_noseam_test");
+        let dir = temp("foreman_cli_lines_noseam_test");
         let t = arc_tracker();
         let src = write_and_read(&dir, "src.rs", "moved\n", &t);
 
@@ -1325,22 +1518,33 @@ mod line_range_tests {
             &serde_json::json!({"source": src, "start_line": 1, "end_line": 1, "dest": fresh}),
             &t,
         );
-        assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "moved\n", "no leading blank in a new file");
+        assert_eq!(
+            std::fs::read_to_string(&fresh).unwrap(),
+            "moved\n",
+            "no leading blank in a new file"
+        );
 
         let padded = write_and_read(&dir, "padded.rs", "existing\n\n", &t);
         let out = tool_copy_lines(
             &serde_json::json!({"source": src, "start_line": 1, "end_line": 1, "dest": padded}),
             &t,
         );
-        assert_eq!(std::fs::read_to_string(&padded).unwrap(), "existing\n\nmoved\n", "no double blank");
-        assert!(!out.contains("blank line"), "nothing was added, so say nothing: {out}");
+        assert_eq!(
+            std::fs::read_to_string(&padded).unwrap(),
+            "existing\n\nmoved\n",
+            "no double blank"
+        );
+        assert!(
+            !out.contains("blank line"),
+            "nothing was added, so say nothing: {out}"
+        );
     }
 
     /// An explicit dest_line is an exact instruction; inserting a separator
     /// there would shift the very position the caller chose.
     #[test]
     fn an_explicit_destination_line_is_placed_exactly() {
-        let dir = temp("fugue_lines_exact_test");
+        let dir = temp("foreman_cli_lines_exact_test");
         let t = arc_tracker();
         let src = write_and_read(&dir, "src.rs", "inserted\n", &t);
         let dest = write_and_read(&dir, "dest.rs", "one\ntwo\n", &t);
@@ -1349,8 +1553,14 @@ mod line_range_tests {
             &serde_json::json!({"source": src, "start_line": 1, "end_line": 1, "dest": dest, "dest_line": 2}),
             &t,
         );
-        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "one\ninserted\ntwo\n");
-        assert!(!out.contains("blank line"), "exact placement is not padded: {out}");
+        assert_eq!(
+            std::fs::read_to_string(&dest).unwrap(),
+            "one\ninserted\ntwo\n"
+        );
+        assert!(
+            !out.contains("blank line"),
+            "exact placement is not padded: {out}"
+        );
     }
 
     /// The whole point: both tools are plain std::fs work, so No-Shell
@@ -1363,7 +1573,10 @@ mod line_range_tests {
             .collect();
         assert!(names.contains(&"copy_lines".to_string()));
         assert!(names.contains(&"delete_lines".to_string()));
-        assert!(tool_mutates_filesystem("copy_lines"), "copy_lines writes the destination");
+        assert!(
+            tool_mutates_filesystem("copy_lines"),
+            "copy_lines writes the destination"
+        );
         assert!(tool_mutates_filesystem("delete_lines"));
     }
 
@@ -1372,14 +1585,20 @@ mod line_range_tests {
     /// file.
     #[test]
     fn read_file_returns_the_requested_slice_and_counts_only_it_as_read() {
-        let dir = temp("fugue_read_file_slice");
+        let dir = temp("foreman_cli_read_file_slice");
         let t = arc_tracker();
         let p = dir.join("f.rs");
         std::fs::write(&p, "a\nb\nc\nd\ne\n").unwrap();
         let path = p.to_string_lossy().to_string();
 
-        let out = tool_read_file(&serde_json::json!({"path": path, "start_line": 2, "end_line": 4}), &t);
-        assert!(out.contains("(5 lines total)"), "must report total lines: {out}");
+        let out = tool_read_file(
+            &serde_json::json!({"path": path, "start_line": 2, "end_line": 4}),
+            &t,
+        );
+        assert!(
+            out.contains("(5 lines total)"),
+            "must report total lines: {out}"
+        );
         assert!(out.contains("Showing lines 2 to 4:"), "header: {out}");
         assert!(out.contains("2: b"), "line 2: {out}");
         assert!(out.contains("3: c"), "line 3: {out}");
@@ -1392,7 +1611,10 @@ mod line_range_tests {
             &serde_json::json!({"path": path, "content": "replacement\n"}),
             &t,
         );
-        assert!(whole_file.starts_with("REFUSED"), "partial read must not permit a whole-file replace: {whole_file}");
+        assert!(
+            whole_file.starts_with("REFUSED"),
+            "partial read must not permit a whole-file replace: {whole_file}"
+        );
     }
 }
 
@@ -1418,7 +1640,9 @@ mod edit_safety_tests {
     #[test]
     fn unread_file_cannot_be_altered() {
         let t = tracker();
-        let err = t.check_seen("some/file.rs", "content\n", false).unwrap_err();
+        let err = t
+            .check_seen("some/file.rs", "content\n", false)
+            .unwrap_err();
         assert!(err.contains("has not been read"), "{err}");
     }
 
@@ -1442,8 +1666,10 @@ mod edit_safety_tests {
         for start in (1..=total).step_by(25) {
             t.note_read("f.rs", &content, start, (start + 24).min(total));
         }
-        assert!(t.check_seen("f.rs", &content, true).is_ok(),
-            "seven-chunk style reads should satisfy the whole-file gate");
+        assert!(
+            t.check_seen("f.rs", &content, true).is_ok(),
+            "seven-chunk style reads should satisfy the whole-file gate"
+        );
     }
 
     #[test]
@@ -1482,7 +1708,12 @@ mod edit_safety_tests {
         assert!(looks_truncated(&old, &new).is_none());
 
         // Deleting a handful of lines is normal work.
-        let trimmed: String = old.lines().take(old.lines().count() - 5).collect::<Vec<_>>().join("\n") + "\n}\n";
+        let trimmed: String = old
+            .lines()
+            .take(old.lines().count() - 5)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n}\n";
         assert!(looks_truncated(&old, &trimmed).is_none());
     }
 
@@ -1521,7 +1752,10 @@ mod multi_pattern_search_tests {
 
     #[test]
     fn accepts_a_single_pattern_or_an_array() {
-        assert_eq!(search_needles(&serde_json::json!({"pattern": "Foo"})), vec!["foo"]);
+        assert_eq!(
+            search_needles(&serde_json::json!({"pattern": "Foo"})),
+            vec!["foo"]
+        );
         assert_eq!(
             search_needles(&serde_json::json!({"pattern": ["Foo", "BAR"]})),
             vec!["foo", "bar"]
@@ -1548,7 +1782,7 @@ mod multi_pattern_search_tests {
     /// the same symbols five separate times. A file path must search that file.
     #[test]
     fn a_file_path_is_searched_as_that_file() {
-        let dir = std::env::temp_dir().join("fugue_search_file_root_test");
+        let dir = std::env::temp_dir().join("foreman_cli_search_file_root_test");
         let _ = std::fs::create_dir_all(&dir);
         let file = dir.join("needle.rs");
         std::fs::write(&file, "fn unrelated() {}\nfn wanted_symbol() {}\n").unwrap();
@@ -1583,8 +1817,14 @@ mod multi_pattern_search_tests {
             .expect("search_files is always offered")
             .function
             .description;
-        assert!(desc.contains("LITERAL"), "must warn patterns are not regex: {desc}");
-        assert!(desc.contains("single file"), "must offer file paths as roots: {desc}");
+        assert!(
+            desc.contains("LITERAL"),
+            "must warn patterns are not regex: {desc}"
+        );
+        assert!(
+            desc.contains("single file"),
+            "must offer file paths as roots: {desc}"
+        );
     }
 
     /// Regression: the model passed "fn alpha|fn beta" expecting regex
@@ -1593,7 +1833,7 @@ mod multi_pattern_search_tests {
     /// array is how you match any-of.
     #[test]
     fn a_pipe_pattern_miss_explains_literal_matching() {
-        let dir = std::env::temp_dir().join("fugue_search_pipe_hint_test");
+        let dir = std::env::temp_dir().join("foreman_cli_search_pipe_hint_test");
         let _ = std::fs::create_dir_all(&dir);
         std::fs::write(dir.join("code.rs"), "fn alpha() {}\nfn beta() {}\n").unwrap();
 
@@ -1602,7 +1842,10 @@ mod multi_pattern_search_tests {
             "path": dir.to_string_lossy(),
         }));
         assert!(out.contains("No matches"), "{out}");
-        assert!(out.contains("literal"), "must say matching is literal: {out}");
+        assert!(
+            out.contains("literal"),
+            "must say matching is literal: {out}"
+        );
         assert!(out.contains("array"), "must point at the array form: {out}");
     }
 }
@@ -1612,12 +1855,16 @@ mod batch_edit_tests {
     use super::*;
 
     fn edits(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
-        pairs.iter().map(|(o, n)| (o.to_string(), n.to_string())).collect()
+        pairs
+            .iter()
+            .map(|(o, n)| (o.to_string(), n.to_string()))
+            .collect()
     }
 
     #[test]
     fn single_edit_still_works() {
-        let (out, retargeted) = apply_replacements("hello world", &edits(&[("world", "there")])).unwrap();
+        let (out, retargeted) =
+            apply_replacements("hello world", &edits(&[("world", "there")])).unwrap();
         assert_eq!(out, "hello there");
         assert_eq!(retargeted, 0);
     }
@@ -1628,7 +1875,11 @@ mod batch_edit_tests {
         let src = "struct A { x: u8, y: u8, z: u8 }";
         let (out, _) = apply_replacements(
             src,
-            &edits(&[("x: u8", "pub x: u8"), ("y: u8", "pub y: u8"), ("z: u8", "pub z: u8")]),
+            &edits(&[
+                ("x: u8", "pub x: u8"),
+                ("y: u8", "pub y: u8"),
+                ("z: u8", "pub z: u8"),
+            ]),
         )
         .unwrap();
         assert_eq!(out, "struct A { pub x: u8, pub y: u8, pub z: u8 }");
@@ -1644,7 +1895,10 @@ mod batch_edit_tests {
             &edits(&[("alpha", "ALPHA"), ("nonexistent", "x"), ("gamma", "GAMMA")]),
         )
         .unwrap_err();
-        assert!(err.contains("edit 2 of 3"), "must name the failing edit: {err}");
+        assert!(
+            err.contains("edit 2 of 3"),
+            "must name the failing edit: {err}"
+        );
         assert!(err.contains("not found"), "{err}");
     }
 
@@ -1671,13 +1925,22 @@ mod batch_edit_tests {
         let file = "mod domain;\r\n\r\nuse crate::domain::*;\r\nuse std::io;\r\n";
         let (out, retargeted) = apply_replacements(
             file,
-            &edits(&[("mod domain;\n\nuse crate::domain::*;", "mod domain;\nmod tools;\n\nuse crate::domain::*;")]),
+            &edits(&[(
+                "mod domain;\n\nuse crate::domain::*;",
+                "mod domain;\nmod tools;\n\nuse crate::domain::*;",
+            )]),
         )
         .unwrap();
         assert_eq!(retargeted, 1, "should report that endings were retargeted");
         assert!(out.contains("mod tools;"), "the edit landed: {out:?}");
-        assert!(!out.contains('\n') || out.contains("\r\n"), "file stays CRLF: {out:?}");
-        assert!(!out.replace("\r\n", "").contains('\n'), "no stray bare LF introduced: {out:?}");
+        assert!(
+            !out.contains('\n') || out.contains("\r\n"),
+            "file stays CRLF: {out:?}"
+        );
+        assert!(
+            !out.replace("\r\n", "").contains('\n'),
+            "no stray bare LF introduced: {out:?}"
+        );
     }
 
     /// And the reverse, so a CRLF snippet works against an LF file.
@@ -1692,7 +1955,8 @@ mod batch_edit_tests {
     /// A genuine miss must stay a miss — translation must not invent matches.
     #[test]
     fn line_ending_tolerance_does_not_invent_matches() {
-        let err = apply_replacements("a\r\nb\r\n", &edits(&[("totally\nabsent", "x")])).unwrap_err();
+        let err =
+            apply_replacements("a\r\nb\r\n", &edits(&[("totally\nabsent", "x")])).unwrap_err();
         assert!(err.contains("not found"), "{err}");
     }
 
@@ -1700,9 +1964,15 @@ mod batch_edit_tests {
     /// because they are equally invisible to the model but not safe to guess at.
     #[test]
     fn whitespace_near_miss_is_explained() {
-        let err = apply_replacements("let x = 1;\n    \nlet y = 2;\n", &edits(&[("let x = 1;\n\nlet y = 2;", "z")]))
-            .unwrap_err();
-        assert!(err.contains("differs in whitespace"), "must explain the invisible difference: {err}");
+        let err = apply_replacements(
+            "let x = 1;\n    \nlet y = 2;\n",
+            &edits(&[("let x = 1;\n\nlet y = 2;", "z")]),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("differs in whitespace"),
+            "must explain the invisible difference: {err}"
+        );
     }
 
     #[test]
@@ -1714,7 +1984,10 @@ mod batch_edit_tests {
             "path": "f",
             "edits": [{"old_string": "a", "new_string": "b"}, {"old_string": "c", "new_string": "d"}]
         });
-        assert_eq!(parse_edits(&batch).unwrap(), edits(&[("a", "b"), ("c", "d")]));
+        assert_eq!(
+            parse_edits(&batch).unwrap(),
+            edits(&[("a", "b"), ("c", "d")])
+        );
 
         assert!(parse_edits(&serde_json::json!({"path": "f"})).is_err());
         assert!(parse_edits(&serde_json::json!({"path": "f", "edits": []})).is_err());
@@ -1731,7 +2004,10 @@ mod batch_edit_tests {
         let src = "/// Key files by canonical path so `.\\src\\main.rs` stays stable\nfn f() {}\n";
         let err = apply_replacements(
             src,
-            &edits(&[("/// Key files by canonical path so `\\.\\src\\main.rs` stays stable", "x")]),
+            &edits(&[(
+                "/// Key files by canonical path so `\\.\\src\\main.rs` stays stable",
+                "x",
+            )]),
         )
         .unwrap_err();
         assert!(err.contains("diverges"), "must locate the mismatch: {err}");
@@ -1748,6 +2024,9 @@ mod batch_edit_tests {
     fn a_total_miss_stays_terse() {
         let err = apply_replacements("alpha beta\n", &edits(&[("zzz qqq", "x")])).unwrap_err();
         assert!(err.contains("not found"), "{err}");
-        assert!(!err.contains("diverges"), "no divergence noise on a total miss: {err}");
+        assert!(
+            !err.contains("diverges"),
+            "no divergence noise on a total miss: {err}"
+        );
     }
 }

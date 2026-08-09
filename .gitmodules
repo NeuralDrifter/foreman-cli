@@ -1,0 +1,3 @@
+[submodule "Vendor/Open-XML-SDK"]
+	path = Vendor/Open-XML-SDK
+	url = https://github.com/dotnet/Open-XML-SDK.git

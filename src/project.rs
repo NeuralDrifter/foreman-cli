@@ -828,7 +828,7 @@ mod tests {
     fn test_project() -> PathBuf {
         let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
-            "fugue_project_workspace_{}_{}",
+            "foreman_cli_project_workspace_{}_{}",
             std::process::id(),
             sequence
         ));

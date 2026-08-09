@@ -1,4 +1,4 @@
-# Boundary Refactor Plan: fugue
+# Boundary Refactor Plan: foreman-cli
 
 Status: complete — phase 5 verified (build + 59/59 tests green from clean, no
 warnings). Followed by clean-code over the touched hotspots, per normal handoff.
@@ -163,4 +163,3 @@ Noted-but-deferred (candidate bugs / future work, NOT changed here):
 - The shell-policy explanation prose is repeated (as *text*) in tools.rs
   (run_command description), menu.rs (mode switch notes), and policy.rs comments —
   a documentation-only duplication, not code; reconciled only if it drifts badly.
-

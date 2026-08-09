@@ -6,7 +6,7 @@
 //   Unrestricted — run_command is offered, and nothing filters what it runs.
 //   NoShell      — run_command is not offered at all.
 //
-// There is deliberately no middle mode. Fugue previously shipped "LAN-Only",
+// There is deliberately no middle mode. The application previously shipped "LAN-Only",
 // which parsed command strings and refused the ones that looked like they
 // reached a public host. It was removed because a string filter cannot see what
 // a command actually does: `python script.py` passes any such filter, and the
@@ -107,5 +107,9 @@ pub(crate) fn can_dispatch(depth: u8) -> bool {
 
 /// Tool-call rounds allowed at this depth.
 pub(crate) fn max_turns(depth: u8) -> usize {
-    if depth == 0 { MAX_TURNS_INTERACTIVE } else { MAX_TURNS_AGENT }
+    if depth == 0 {
+        MAX_TURNS_INTERACTIVE
+    } else {
+        MAX_TURNS_AGENT
+    }
 }

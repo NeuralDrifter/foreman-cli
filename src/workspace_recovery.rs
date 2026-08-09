@@ -28,7 +28,20 @@ struct RecoveredDocument {
 
 pub(crate) fn load(workspace: &mut ProjectWorkspace) -> Result<bool, String> {
     let path = recovery_path(&workspace.root)?;
-    load_from(workspace, &path)
+    let legacy = legacy_recovery_path(&workspace.root)?;
+    load_from_candidates(workspace, &path, &legacy)
+}
+
+fn load_from_candidates(
+    workspace: &mut ProjectWorkspace,
+    current: &Path,
+    legacy: &Path,
+) -> Result<bool, String> {
+    if current.exists() {
+        load_from(workspace, current)
+    } else {
+        load_from(workspace, legacy)
+    }
 }
 
 fn load_from(workspace: &mut ProjectWorkspace, path: &Path) -> Result<bool, String> {
@@ -145,14 +158,22 @@ fn validate_recovery(recovery: &RecoveryFile) -> Result<(), String> {
 }
 
 fn recovery_path(root: &Path) -> Result<PathBuf, String> {
-    let home = dirs::home_dir().ok_or_else(|| "Home directory is unavailable.".to_string())?;
+    let directory = crate::app_paths::data_subdirectory("workspaces")
+        .ok_or_else(|| "Home directory is unavailable.".to_string())?;
+    recovery_path_in(root, &directory)
+}
+
+fn legacy_recovery_path(root: &Path) -> Result<PathBuf, String> {
+    let directory = crate::app_paths::legacy_data_subdirectory("workspaces")
+        .ok_or_else(|| "Home directory is unavailable.".to_string())?;
+    recovery_path_in(root, &directory)
+}
+
+fn recovery_path_in(root: &Path, directory: &Path) -> Result<PathBuf, String> {
     let canonical = std::fs::canonicalize(root)
         .map_err(|error| format!("Could not resolve project root: {error}"))?;
     let digest = Sha256::digest(canonical.to_string_lossy().as_bytes());
-    Ok(home
-        .join(".fugue")
-        .join("workspaces")
-        .join(format!("{:x}.json", digest)))
+    Ok(directory.join(format!("{:x}.json", digest)))
 }
 
 fn relative_path(root: &Path, path: &Path) -> Result<PathBuf, String> {
@@ -246,7 +267,8 @@ mod tests {
 
     #[test]
     fn recovery_round_trip_restores_unsaved_content_and_cursor() {
-        let root = std::env::temp_dir().join(format!("fugue_recovery_{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("foreman_cli_recovery_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("main.rs"), "fn main() {}").unwrap();
@@ -271,6 +293,39 @@ mod tests {
             "!fn main() {}"
         );
         assert!(restored.active_document().unwrap().is_dirty);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_recovery_is_used_when_current_recovery_is_absent() {
+        let root = std::env::temp_dir().join(format!(
+            "foreman_cli_legacy_recovery_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("notes.txt"), "saved").unwrap();
+        let current = root.join("current.json");
+        let legacy = root.join("legacy.json");
+        let mut source = ProjectWorkspace::open(root.clone()).unwrap();
+        source.selected = source
+            .entries
+            .iter()
+            .position(|entry| entry.name == "notes.txt")
+            .unwrap();
+        source.open_selected();
+        source
+            .active_document_mut()
+            .unwrap()
+            .insert_text("unsaved ");
+        save_to(&source, &legacy).unwrap();
+
+        let mut restored = ProjectWorkspace::open(root.clone()).unwrap();
+        assert!(load_from_candidates(&mut restored, &current, &legacy).unwrap());
+        assert_eq!(
+            restored.active_document().unwrap().content(),
+            "unsaved saved"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 }

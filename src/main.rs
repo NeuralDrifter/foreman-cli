@@ -1,18 +1,13 @@
 use clap::Parser;
 use crossterm::{
-    event::{EnableMouseCapture, DisableMouseCapture},
+    event::{DisableMouseCapture, EnableMouseCapture},
     execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
-use ratatui::{
-    backend::CrosstermBackend,
-    layout::Rect,
-    widgets::ListState,
-    Terminal,
-};
+use ratatui::{Terminal, backend::CrosstermBackend, layout::Rect, widgets::ListState};
+use std::io;
 use syntect::highlighting::ThemeSet;
 use syntect::parsing::SyntaxSet;
-use std::io;
 use tokio::sync::mpsc;
 
 mod api;
@@ -38,6 +33,8 @@ mod change_review;
 
 mod language_service;
 
+mod app_paths;
+
 mod tools;
 
 mod agent;
@@ -53,7 +50,7 @@ mod ui;
 use ui::*;
 
 #[derive(Parser, Debug)]
-#[command(name = "fugue")]
+#[command(name = "foreman-cli")]
 #[command(about = "An agentic CLI for coding and work", long_about = None)]
 struct Args {
     #[arg(short, long)]
@@ -73,7 +70,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut dropdown_state = ListState::default();
     dropdown_state.select(Some(0));
 
-    let mut chat_history = vec![sys_msg("Welcome to Fugue! Use Providers -> DeepSeek to load your key, then type a message!".to_string())];
+    let mut chat_history = vec![sys_msg(
+        "Welcome to foreman-cli! Use Providers -> DeepSeek to load your key, then type a message!"
+            .to_string(),
+    )];
     if let Some(task) = args.task {
         chat_history.push(ChatMessage {
             role: "user".to_string(),

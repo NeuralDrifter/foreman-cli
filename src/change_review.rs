@@ -91,7 +91,7 @@ impl ChangeReview {
         }
         replace_file(&target, &output.stdout)?;
         self.status = format!(
-            "Reverted {} after saving a Fugue backup.",
+            "Reverted {} after saving a foreman-cli backup.",
             relative.display()
         );
         self.refresh(root);
@@ -278,15 +278,14 @@ fn confined_existing_file(root: &Path, relative: &Path) -> Result<PathBuf, Strin
 }
 
 fn backup_file(root: &Path, relative: &Path, source: &Path) -> Result<(), String> {
-    let home = dirs::home_dir().ok_or_else(|| "Home directory is unavailable.".to_string())?;
+    let backup_root = crate::app_paths::data_subdirectory("review-backups")
+        .ok_or_else(|| "Home directory is unavailable.".to_string())?;
     let project = root.file_name().unwrap_or_default();
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|error| format!("System clock error: {error}"))?
         .as_nanos();
-    let backup = home
-        .join(".fugue")
-        .join("review-backups")
+    let backup = backup_root
         .join(project)
         .join(stamp.to_string())
         .join(relative);
@@ -316,8 +315,14 @@ fn replace_file(target: &Path, content: &[u8]) -> Result<(), String> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|error| format!("System clock error: {error}"))?
         .as_nanos();
-    let temporary = parent.join(format!(".fugue-review-{}-{nonce}.tmp", std::process::id()));
-    let displaced = parent.join(format!(".fugue-review-{}-{nonce}.old", std::process::id()));
+    let temporary = parent.join(format!(
+        ".foreman-cli-review-{}-{nonce}.tmp",
+        std::process::id()
+    ));
+    let displaced = parent.join(format!(
+        ".foreman-cli-review-{}-{nonce}.old",
+        std::process::id()
+    ));
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -382,7 +387,7 @@ mod tests {
     fn review_discovers_and_loads_a_working_tree_diff() {
         let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
-            "fugue_change_review_{}_{}",
+            "foreman_cli_change_review_{}_{}",
             std::process::id(),
             sequence
         ));
@@ -390,9 +395,9 @@ mod tests {
         run_git(&root, &["init"]);
         run_git(
             &root,
-            &["config", "user.email", "fugue-test@example.invalid"],
+            &["config", "user.email", "foreman-cli-test@example.invalid"],
         );
-        run_git(&root, &["config", "user.name", "Fugue Test"]);
+        run_git(&root, &["config", "user.name", "foreman-cli Test"]);
         run_git(&root, &["config", "commit.gpgsign", "false"]);
         std::fs::write(root.join("sample.txt"), "before\n").unwrap();
         run_git(&root, &["add", "sample.txt"]);

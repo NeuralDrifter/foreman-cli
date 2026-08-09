@@ -1,6 +1,6 @@
 use crate::api::*;
-use crate::policy::*;
 use crate::file_tools::TOOL_OUTPUT_LIMIT;
+use crate::policy::*;
 
 pub(crate) fn get_tools(policy: ShellPolicy, depth: u8) -> Vec<Tool> {
     // Nothing filters this command, and the description says so. Claiming a
@@ -301,7 +301,10 @@ mod agent_containment_tests {
     }
 
     fn tool_names_for(policy: ShellPolicy, depth: u8) -> Vec<String> {
-        get_tools(policy, depth).into_iter().map(|t| t.function.name).collect()
+        get_tools(policy, depth)
+            .into_iter()
+            .map(|t| t.function.name)
+            .collect()
     }
 
     /// The core invariant: whatever the session allows, a dispatched agent gets
@@ -328,8 +331,17 @@ mod agent_containment_tests {
     #[test]
     fn dispatched_agents_keep_the_file_tools() {
         let names = agent_tools(ShellPolicy::Unrestricted);
-        for expected in ["read_file", "list_files", "search_files", "write_file", "edit_file"] {
-            assert!(names.contains(&expected.to_string()), "{expected} missing for agents");
+        for expected in [
+            "read_file",
+            "list_files",
+            "search_files",
+            "write_file",
+            "edit_file",
+        ] {
+            assert!(
+                names.contains(&expected.to_string()),
+                "{expected} missing for agents"
+            );
         }
     }
 
@@ -343,8 +355,14 @@ mod agent_containment_tests {
             .expect("dispatch_agents offered at depth 0")
             .function
             .description;
-        assert!(desc.contains("NO shell"), "must state agents have no shell: {desc}");
-        assert!(desc.contains("cannot dispatch agents"), "must state agents cannot recurse: {desc}");
+        assert!(
+            desc.contains("NO shell"),
+            "must state agents have no shell: {desc}"
+        );
+        assert!(
+            desc.contains("cannot dispatch agents"),
+            "must state agents cannot recurse: {desc}"
+        );
         assert!(
             desc.contains(&MAX_AGENTS_PER_DISPATCH.to_string()),
             "must state the fan-out limit: {desc}",
@@ -364,7 +382,10 @@ mod agent_containment_tests {
     #[test]
     fn dispatch_stops_at_the_depth_limit() {
         assert!(can_dispatch(0), "the interactive session may dispatch");
-        assert!(!can_dispatch(MAX_DISPATCH_DEPTH), "agents at the limit may not");
+        assert!(
+            !can_dispatch(MAX_DISPATCH_DEPTH),
+            "agents at the limit may not"
+        );
 
         for policy in [ShellPolicy::Unrestricted, ShellPolicy::NoShell] {
             assert!(
@@ -396,14 +417,30 @@ mod agent_containment_tests {
     /// session a human is watching.
     #[test]
     fn every_cost_factor_is_bounded() {
-        const { assert!(MAX_DISPATCH_DEPTH >= 1, "the session must be able to dispatch at all") };
-        const { assert!(MAX_AGENTS_PER_DISPATCH > 0, "fan-out must be bounded above zero") };
-        assert!(max_turns(0) > 0 && max_turns(1) > 0, "both turn limits are real");
+        const {
+            assert!(
+                MAX_DISPATCH_DEPTH >= 1,
+                "the session must be able to dispatch at all"
+            )
+        };
+        const {
+            assert!(
+                MAX_AGENTS_PER_DISPATCH > 0,
+                "fan-out must be bounded above zero"
+            )
+        };
+        assert!(
+            max_turns(0) > 0 && max_turns(1) > 0,
+            "both turn limits are real"
+        );
         assert!(
             max_turns(1) < max_turns(0),
             "an unattended agent gets less rope than the watched session",
         );
-        assert!(AGENT_TIMEOUT.as_secs() > 0, "agents must have a wall-clock ceiling");
+        assert!(
+            AGENT_TIMEOUT.as_secs() > 0,
+            "agents must have a wall-clock ceiling"
+        );
     }
 
     /// The chain that used to reach the network: an agent writes a script, then
@@ -419,7 +456,7 @@ mod agent_containment_tests {
             .unwrap_or_default()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "fugue_agent_chain_test_{}_{}",
+            "foreman_cli_agent_chain_test_{}_{}",
             std::process::id(),
             unique
         ));
@@ -459,18 +496,23 @@ mod agent_containment_tests {
 #[cfg(test)]
 mod tool_surface_tests {
     use super::*;
-    use crate::policy::ShellPolicy;
     use crate::file_tools::tool_mutates_filesystem;
+    use crate::policy::ShellPolicy;
 
     fn tool_names(policy: ShellPolicy) -> Vec<String> {
-        get_tools(policy, 0).into_iter().map(|t| t.function.name).collect()
+        get_tools(policy, 0)
+            .into_iter()
+            .map(|t| t.function.name)
+            .collect()
     }
 
     #[test]
     fn no_shell_mode_offers_no_shell() {
         let names = tool_names(ShellPolicy::NoShell);
-        assert!(!names.contains(&"run_command".to_string()),
-            "No-Shell must not expose a process-spawning tool");
+        assert!(
+            !names.contains(&"run_command".to_string()),
+            "No-Shell must not expose a process-spawning tool"
+        );
     }
 
     #[test]
@@ -487,26 +529,52 @@ mod tool_surface_tests {
             .expect("run_command offered when unrestricted")
             .function
             .description;
-        assert!(desc.contains("not filtered"), "must state commands are unfiltered: {desc}");
+        assert!(
+            desc.contains("not filtered"),
+            "must state commands are unfiltered: {desc}"
+        );
     }
 
     #[test]
     fn file_tools_available_in_every_mode() {
         for policy in [ShellPolicy::Unrestricted, ShellPolicy::NoShell] {
             let names = tool_names(policy);
-            for expected in ["read_file", "list_files", "search_files", "write_file", "move_path", "create_directory"] {
-                assert!(names.contains(&expected.to_string()), "{expected} missing for {policy:?}");
+            for expected in [
+                "read_file",
+                "list_files",
+                "search_files",
+                "write_file",
+                "move_path",
+                "create_directory",
+            ] {
+                assert!(
+                    names.contains(&expected.to_string()),
+                    "{expected} missing for {policy:?}"
+                );
             }
         }
     }
 
     #[test]
     fn mutating_tools_are_gated() {
-        for name in ["write_file", "edit_file", "copy_lines", "delete_lines", "move_path", "create_directory"] {
-            assert!(tool_mutates_filesystem(name), "{name} must require approval");
+        for name in [
+            "write_file",
+            "edit_file",
+            "copy_lines",
+            "delete_lines",
+            "move_path",
+            "create_directory",
+        ] {
+            assert!(
+                tool_mutates_filesystem(name),
+                "{name} must require approval"
+            );
         }
         for name in ["read_file", "list_files", "search_files"] {
-            assert!(!tool_mutates_filesystem(name), "{name} should not need approval");
+            assert!(
+                !tool_mutates_filesystem(name),
+                "{name} should not need approval"
+            );
         }
     }
 
@@ -527,9 +595,18 @@ mod tool_surface_tests {
             .expect("run_command offered when unrestricted")
             .function
             .description;
-        assert!(desc.contains("`&&`"), "must warn that && is a parse error: {desc}");
-        assert!(desc.contains("Select-Object -First"), "must warn against head-truncating output");
-        assert!(desc.contains("message-format=short"), "must offer a compact alternative");
+        assert!(
+            desc.contains("`&&`"),
+            "must warn that && is a parse error: {desc}"
+        );
+        assert!(
+            desc.contains("Select-Object -First"),
+            "must warn against head-truncating output"
+        );
+        assert!(
+            desc.contains("message-format=short"),
+            "must offer a compact alternative"
+        );
         assert!(
             desc.contains("DO NOT REWRITE SOURCE FILES THROUGH THIS SHELL"),
             "must warn that shell file surgery mangles line endings: {desc}",
@@ -545,7 +622,13 @@ mod tool_surface_tests {
             .expect("edit_file offered")
             .function
             .description;
-        assert!(desc.contains("BATCH YOUR EDITS"), "must ask for batched edits: {desc}");
-        assert!(desc.contains("all-or-nothing"), "must state the failure semantics");
+        assert!(
+            desc.contains("BATCH YOUR EDITS"),
+            "must ask for batched edits: {desc}"
+        );
+        assert!(
+            desc.contains("all-or-nothing"),
+            "must state the failure semantics"
+        );
     }
 }
