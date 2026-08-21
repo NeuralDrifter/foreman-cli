@@ -1,5 +1,8 @@
 # Refactor Plan: foreman-cli
 
+> Historical completed planning record. See `architecture.md` for the current
+> module map and enforced boundaries.
+
 Status: complete — decomposition finished (phase 5 verified), followed by a
 clean-code pass over the new modules (structure-only, behavior unchanged).
 | Started: 2026-08-04

@@ -1,84 +1,126 @@
-# foreman-cli — module map
+# Architecture
 
-Single-binary agentic CLI/TUI. One module per concern, dependency rule drawn
-below. `api`, `policy`, `skills`, `file_tools` are leaves; everything else sits
-above them and may import them but not the reverse.
+foreman-cli is a single Windows terminal application. `main.rs` creates the
+application state and terminal, while the remaining modules separate provider
+transport, agent orchestration, tool enforcement, project editing, persistence,
+and rendering.
 
-## Dependency rule
+## Module map
 
-```
-ui ──► menu ──► state ──► tools ──► api    (leaves)
- │       │        │          │
- │       │        └──► file_tools ──► policy
- │       └──► agent ──► skills ──► api
- │              │   └──► signals ──► skills
- │              │   └──► tools, policy, file_tools, api
- └──► signals
-```
+| Module | Responsibility |
+|---|---|
+| `main.rs` | CLI argument parsing, terminal setup, application composition, and cleanup |
+| `api.rs` | DeepSeek-compatible request, response, message, and tool wire types |
+| `agent.rs` | Bounded provider loop, tool routing, command execution, and background-agent coordination |
+| `signals.rs` | Typed agent-to-UI messages, lifecycle events, approval requests, and skill changes |
+| `policy.rs` | Shell policy and dispatch depth, fan-out, turn, and runtime limits |
+| `tools.rs` | Model-visible tool schemas for the current policy and dispatch depth |
+| `file_tools.rs` | Workspace confinement, file operations, edit tracking, backups, mutation summaries, and mutation dispatch |
+| `skills.rs` | Skill discovery, parsing, provenance validation, activation lookup, and prompt construction |
+| `skill_installer.rs` | Allowlisted remote download, deterministic checks, tool-free safety review, confirmation data, and create-new installation |
+| `project.rs` | Project-confined explorer, editor buffers, tabs, undo/redo, search, and safe saves |
+| `workspace_recovery.rs` | Versioned, bounded, project-relative recovery snapshots |
+| `change_review.rs` | Git diff discovery, review navigation, and confirmed tracked-file reverts with backups |
+| `language_service.rs` | Optional `rust-analyzer` JSON-RPC bridge, diagnostics, and completion state |
+| `app_paths.rs` | Application data locations and legacy-data compatibility |
+| `menu.rs` | Menu actions and chat-history import/export |
+| `state.rs` | Shared application and popup state |
+| `ui.rs` | Input loop, focus handling, popups, and Ratatui rendering |
 
-Acyclic: every `use crate::` edge points at a module that never points back.
-A module's dependencies are explicit `use crate::` lines; the Rust module system
-is the enforcement — a cycle won't compile. Keep it that way: when you need
-something from below, import it; never make a leaf import one of its dependents.
+## Agent and UI boundary
 
-## Module responsibilities
+Provider-produced messages enter the UI only through `AgentEvent::Message`.
+Permission requests, skill changes, and completion use separate enum variants,
+so model text cannot impersonate application control messages.
 
-| Module        | Owns |
-|---------------|------|
-| `api.rs`      | DeepSeek/OpenAI wire types (ChatRequest/Message/Tool/...) |
-| `policy.rs`   | ShellPolicy, runaway-cost limits, dispatched-agent policy |
-| `skills.rs`   | Skill struct, parse/load/resolve, system-prompt gen, sys_msg |
-| `skill_installer.rs` | Confined remote download, isolated LLM safety review, pending-install validation, create-new persistence |
-| `project.rs` | Project-root-confined explorer, editor buffers, tabs, undo/redo, search, and safe file operations |
-| `workspace_recovery.rs` | Versioned, bounded, project-relative recovery snapshots for unsaved editor sessions |
-| `change_review.rs` | Read-only Git diff discovery plus explicit, backed-up tracked-file reverts |
-| `language_service.rs` | Rust-analyzer JSON-RPC bridge, diagnostics, and reusable completion state |
-| `app_paths.rs` | Current `~/.foreman-cli` paths and explicit compatibility with legacy `.fugue` data |
-| `file_tools.rs`| EVERY file tool (`tool_*`), FileTracker edit-safety protocol, the mutating-tool set, tool dispatch + approval summaries |
-| `tools.rs`    | `get_tools` — the LLM-facing tool schema surface |
-| `signals.rs`  | The agent<->UI out-of-band signal protocol (DONE, PERMISSION_REQUEST, ...) |
-| `state.rs`    | App, PopupType, FileEntry |
-| `agent.rs`    | `fetch_llm_response` orchestration loop, command execution, skill activation, agent dispatch |
-| `menu.rs`     | Menu actions, history import/export, file selector |
-| `ui.rs`       | TUI event loop, rendering, popups |
-| `main.rs`     | Thin entry point only |
+The UI owns human approval. The agent sends a typed approval request and waits
+on a separate action channel before an interactive mutation or command runs.
+Permission bypass is explicit application state and is visible in the Tools
+menu.
 
-## Boundaries that must stay
+## Filesystem boundary
 
-- **All file tools live in `file_tools.rs`** as `tool_*`. The agent loop routes to
-  them; it does not reimplement file reading, editing, or the read/tracker protocol.
-- **The mutating-tool set is declared once** (`file_tools::tool_mutates_filesystem`);
-  dispatch and the approval summary derive from it there.
-- **The signal protocol lives only in `signals.rs`.** Both agent (sender) and
-  ui (receiver) import the constants; never re-type a literal in either module —
-  a drift in one silently breaks the other, and the characterization test in
-  agent.rs pins the wire format.
+All model-visible file operations live in `file_tools.rs`. Every supplied path
+passes through `confine_tool_args` before dispatch. Relative paths resolve
+against the opened project; traversal, outside absolute paths, and existing
+symlink escapes are refused. The returned normalized path is the path the tool
+uses, keeping validation and execution aligned.
+
+Mutations share one classification function and one dispatch path. The
+`FileTracker` requires appropriate prior reads for destructive edits, detects
+stale views, rejects likely truncation, and creates backups before replacing
+existing content.
+
+Project-editor creation and rename accept confined names and do not overwrite
+existing destinations. Recovery snapshots store project-relative paths and
+reject unsupported versions, excessive document counts, oversized files, and
+path traversal. Change review never deletes untracked files; confirmed tracked
+file reverts first copy the current bytes to
+`~/.foreman-cli/review-backups`.
+
+## Shell and delegation boundary
+
+Shell-on mode exposes `run_command`. Commands run in a fresh, non-interactive
+PowerShell process rooted at the opened project with the user's operating-system
+authority. There is no command filter or sandbox. Runtime and captured output
+are bounded.
+
+No-Shell mode omits `run_command` entirely. In-process file tools remain
+available to the interactive agent, and mutations retain the normal approval
+gate.
+
+Dispatched agents always receive No-Shell policy and only the read, list, and
+search file tools. They cannot mutate files, run commands, or dispatch more
+agents. Runtime checks backstop the reduced tool surface. Dispatch fan-out,
+turns, and wall-clock duration are capped.
+
+## Provider boundary
+
+DeepSeek is currently the implemented provider. Both normal conversations and
+remote-skill reviews use clients with connection and request timeouts, disabled
+redirect following, and bounded response bodies. The application does not log
+the API key; it loads a Windows-protected credential from
+`%USERPROFILE%\.deepseek_key.xml`.
+
+Conversation content, tool results, and remote skill content submitted for
+review leave the local machine and are subject to the provider's handling.
 
 ## Remote skill boundary
 
-Remote skill content remains untrusted until installation completes.
-`skill_installer.rs` owns URL allowlisting, download limits, metadata checks,
-the tool-free guardrail call, destination confinement, and create-new writes.
-The UI may approve a reviewed pending value, but must never download or write
-remote skill content directly. URL installs retain a bounded provenance sidecar
-and, on Windows filesystems that support it, a `Zone.Identifier` Mark of the
-Web. Model prompts continue to label the body as untrusted external content and
-refuse to load it if its SHA-256 no longer matches the reviewed download.
+Remote skill content remains untrusted throughout installation and later use.
+The installer enforces HTTPS, an exact host allowlist, URL and content limits,
+strict metadata, a confined destination slug, no overwrite, and a tool-free
+safety-model response with strict structured parsing. Timeout, transport,
+malformed-response, or dangerous-review outcomes fail closed.
 
-## Editor trust boundaries
+An allowed candidate is shown to the user before installation. Installation
+stores the source URL and SHA-256 hash and adds a Windows Mark of the Web when
+the filesystem supports it. At load time, modified remote content is withheld
+from model instructions when it no longer matches the reviewed hash.
 
-Editor recovery stores only project-relative paths and rejects absolute paths,
-parent traversal, oversized snapshots, unsupported versions, and missing files.
-Project creation and rename accept one path component and never overwrite an
-existing destination. Change review does not delete untracked files; reverting
-a tracked file requires confirmation and first copies the current bytes to
-`~/.foreman-cli/review-backups`.
+## Persistent data
 
-The product rename keeps legacy `.fugue` skill provenance and workspace
-recovery readable. History is moved to `.foreman-cli/history` on first use when
-the filesystem permits it, with a safe legacy-directory fallback if migration
-cannot be completed.
+Current data lives below `~/.foreman-cli`:
+
+- `history`: exported chat transcripts.
+- `skills`: installed local and remote skills.
+- `workspaces`: unsaved editor recovery snapshots.
+- `backups`: backups created by agent file tools.
+- `review-backups`: backups created before change-review reverts.
+
+Compatibility reads and migrations for older application data are isolated in
+`app_paths.rs`, `skills.rs`, and `workspace_recovery.rs`.
 
 ## Verification
 
-- Build: `cargo build`   Test: `cargo test`.
+The release gate is:
+
+```powershell
+cargo fmt --all -- --check
+cargo test
+cargo clippy --all-targets --all-features -- -D warnings
+cargo build --release
+git diff --check
+```
+
+Boundary changes require focused tests in the same change.

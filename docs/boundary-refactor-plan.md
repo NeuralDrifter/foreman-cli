@@ -1,5 +1,8 @@
 # Boundary Refactor Plan: foreman-cli
 
+> Historical completed planning record. See `architecture.md` for the current
+> module map and enforced boundaries.
+
 Status: complete — phase 5 verified (build + 59/59 tests green from clean, no
 warnings). Followed by clean-code over the touched hotspots, per normal handoff.
 | Started: 2026-08-05
