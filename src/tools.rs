@@ -1,5 +1,5 @@
 use crate::api::*;
-use crate::file_tools::TOOL_OUTPUT_LIMIT;
+use crate::file_tools::{TOOL_OUTPUT_LIMIT, tool_mutates_filesystem};
 use crate::policy::*;
 
 pub(crate) fn get_tools(policy: ShellPolicy, depth: u8) -> Vec<Tool> {
@@ -13,8 +13,9 @@ pub(crate) fn get_tools(policy: ShellPolicy, depth: u8) -> Vec<Tool> {
          Treat network access, package installs and remote git operations as ordinary actions the \
          user is trusting you with, not as things something else will stop. \
          SHELL DIALECT: `&&` and `||` are parse errors in this shell — chain with `;`, or use `if ($?) {{ ... }}` \
-         when the second command must only run on success. The working directory persists between calls, so \
-         there is no need to `cd` to the project first. \
+         when the second command must only run on success. Each call starts in the opened project root in a \
+         fresh, non-interactive PowerShell process; directory changes do not persist between calls. Runtime \
+         and captured output are bounded. \
          DO NOT REWRITE SOURCE FILES THROUGH THIS SHELL. Splitting, joining or re-writing a file with \
          Get-Content/Set-Content/Out-File or `-split` silently changes its line endings (usually LF to CRLF) and \
          may change its encoding. Nothing will look wrong — `\\r` is invisible in file listings — but afterwards \
@@ -194,6 +195,12 @@ pub(crate) fn get_tools(policy: ShellPolicy, depth: u8) -> Vec<Tool> {
         ),
     ];
 
+    // Dispatched agents have no human approval channel. Keep them useful for
+    // research while making filesystem mutation unavailable by construction.
+    if depth > 0 {
+        tools.retain(|tool| !tool_mutates_filesystem(&tool.function.name));
+    }
+
     // No-Shell withdraws shell access entirely. This is the enforcement: with no
     // process-spawning tool offered, the remaining tools are pure std::fs calls that
     // cannot open a socket, so there is no mechanism to filter and none to bypass.
@@ -223,9 +230,8 @@ pub(crate) fn get_tools(policy: ShellPolicy, depth: u8) -> Vec<Tool> {
                      agents have NO shell — run_command is never offered to them, whatever this session allows — so \
                      they cannot run builds, tests, linters, git, or any other command. They cannot dispatch agents \
                      of their own. At most {} run per call and each is cut off after {} tool-call rounds or {} \
-                     seconds. They can read, search and write files, and they approve their own file writes with no \
-                     human review. Dispatch them for reading, searching, analysis and drafting; do the work that \
-                     needs a command yourself.",
+                     seconds. They can read and search inside the opened project, but cannot modify files. \
+                     Dispatch them for research and analysis; keep edits and commands in the interactive session.",
                     MAX_AGENTS_PER_DISPATCH,
                     MAX_TURNS_AGENT,
                     AGENT_TIMEOUT.as_secs(),
@@ -290,7 +296,6 @@ pub(crate) fn get_tools(policy: ShellPolicy, depth: u8) -> Vec<Tool> {
 #[cfg(test)]
 mod agent_containment_tests {
     use super::*;
-    use crate::file_tools::*;
 
     /// Tools a dispatched agent is offered: always NoShell, always depth >= 1.
     fn agent_tools(session: ShellPolicy) -> Vec<String> {
@@ -326,21 +331,28 @@ mod agent_containment_tests {
         }
     }
 
-    /// Agents keep the tools that spawn no process, so they stay useful for
-    /// reading, searching and drafting.
+    /// Agents keep read-only tools, so they stay useful without gaining an
+    /// unattended mutation path.
     #[test]
-    fn dispatched_agents_keep_the_file_tools() {
+    fn dispatched_agents_keep_only_read_only_file_tools() {
         let names = agent_tools(ShellPolicy::Unrestricted);
-        for expected in [
-            "read_file",
-            "list_files",
-            "search_files",
-            "write_file",
-            "edit_file",
-        ] {
+        for expected in ["read_file", "list_files", "search_files"] {
             assert!(
                 names.contains(&expected.to_string()),
                 "{expected} missing for agents"
+            );
+        }
+        for forbidden in [
+            "write_file",
+            "edit_file",
+            "copy_lines",
+            "delete_lines",
+            "move_path",
+            "create_directory",
+        ] {
+            assert!(
+                !names.contains(&forbidden.to_string()),
+                "{forbidden} gives dispatched agents write authority"
             );
         }
     }
@@ -443,53 +455,14 @@ mod agent_containment_tests {
         );
     }
 
-    /// The chain that used to reach the network: an agent writes a script, then
-    /// runs it. Writing still works (writing is inert). Executing is what mattered,
-    /// and that step no longer exists for a dispatched agent in any session.
-    ///
-    /// Proves the surviving half really is inert: the script is written to disk
-    /// with content that would open a socket, and no agent tool can start it.
+    /// The entire write-then-run chain is absent for dispatched agents.
     #[test]
-    fn agent_can_still_write_a_script_but_never_run_one() {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "foreman_cli_agent_chain_test_{}_{}",
-            std::process::id(),
-            unique
-        ));
-        let _ = std::fs::create_dir_all(&dir);
-        let script = dir.join("written_by_agent.py");
-
-        // Step 1 still succeeds: no extension filter, no content inspection, and
-        // a dispatched agent approves this write itself.
-        let tracker = std::sync::Arc::new(std::sync::Mutex::new(FileTracker::default()));
-        let args = serde_json::json!({
-            "path": script.to_string_lossy(),
-            "content": "import socket\n\
-                        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n\
-                        print('EXECUTED, socket usable:', s.fileno() != -1)\n\
-                        s.close()\n",
-        });
-        let write_result = tool_write_file(&args, &tracker);
-        assert!(
-            !write_result.starts_with("Error") && !write_result.starts_with("REFUSED"),
-            "write should still succeed: {write_result}",
-        );
-        assert!(script.exists(), "the script really is on disk");
-
-        // Step 2 is gone. Whatever the session policy, the agent's tool surface
-        // contains nothing that can start a process, so those bytes stay inert.
+    fn agent_cannot_write_or_run_a_script() {
         for session in [ShellPolicy::Unrestricted, ShellPolicy::NoShell] {
-            assert!(
-                !agent_tools(session).contains(&"run_command".to_string()),
-                "no execution path for a dispatched agent (session {session:?})",
-            );
+            let names = agent_tools(session);
+            assert!(!names.contains(&"write_file".to_string()));
+            assert!(!names.contains(&"run_command".to_string()));
         }
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

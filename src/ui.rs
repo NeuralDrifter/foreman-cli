@@ -1638,7 +1638,7 @@ pub(crate) async fn run_app<B: Backend<Error = io::Error>>(
     ];
 
     // Channel to receive async LLM responses without blocking the UI loop
-    let (tx, mut rx) = mpsc::unbounded_channel::<ChatMessage>();
+    let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();
 
     loop {
         poll_language_events(app);
@@ -1932,6 +1932,7 @@ pub(crate) async fn run_app<B: Backend<Error = io::Error>>(
                                         let shell = app.shell_policy;
                                         let ft = app.file_tracker.clone();
                                         let auto_approve = app.auto_approve_tools.clone();
+                                        let workspace_root = app.project.root.clone();
                                         let (action_tx, action_rx) =
                                             mpsc::unbounded_channel::<bool>();
                                         app.llm_action_tx = Some(action_tx);
@@ -1947,6 +1948,7 @@ pub(crate) async fn run_app<B: Backend<Error = io::Error>>(
                                                 shell_policy: shell,
                                                 file_tracker: ft,
                                                 auto_approve_tools: auto_approve,
+                                                workspace_root,
                                                 depth: 0,
                                             })
                                             .await;
@@ -2051,58 +2053,28 @@ pub(crate) async fn run_app<B: Backend<Error = io::Error>>(
         }
 
         // --- CHECK FOR LLM RESPONSES ---
-        while let Ok(response) = rx.try_recv() {
-            if response.role == "system"
-                && response
-                    .content
-                    .as_deref()
-                    .unwrap_or("")
-                    .starts_with(PERMISSION_REQUEST)
-            {
-                let cmd = response
-                    .content
-                    .as_ref()
-                    .unwrap()
-                    .trim_start_matches(PERMISSION_REQUEST)
-                    .to_string();
-                app.popup = Some(PopupType::CommandApproval { cmd });
-            } else if response.role == "system"
-                && response
-                    .content
-                    .as_deref()
-                    .unwrap_or("")
-                    .starts_with(SKILL_ACTIVATE)
-            {
-                let skill = response
-                    .content
-                    .as_ref()
-                    .unwrap()
-                    .trim_start_matches(SKILL_ACTIVATE)
-                    .to_string();
-                if !app.active_skills.contains(&skill) {
-                    app.active_skills.push(skill);
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                AgentEvent::PermissionRequested(cmd) => {
+                    app.popup = Some(PopupType::CommandApproval { cmd });
                 }
-            } else if response.role == "system"
-                && response
-                    .content
-                    .as_deref()
-                    .unwrap_or("")
-                    .starts_with(SKILL_DEACTIVATE)
-            {
-                let skill = response
-                    .content
-                    .as_ref()
-                    .unwrap()
-                    .trim_start_matches(SKILL_DEACTIVATE)
-                    .to_string();
-                app.active_skills.retain(|s| s != &skill);
-            } else if response.role == "system"
-                && is_done(response.content.as_deref().unwrap_or(""))
-            {
-                app.is_waiting_for_llm = false; // Unblock the input box!
-            } else {
-                app.chat_history.push(response);
-                app.is_dirty = true;
+                AgentEvent::SkillActivated(skill) => {
+                    if !app.active_skills.contains(&skill) {
+                        app.active_skills.push(skill);
+                    }
+                }
+                AgentEvent::SkillDeactivated(skill) => {
+                    app.active_skills.retain(|active| active != &skill);
+                }
+                AgentEvent::Finished => {
+                    app.is_waiting_for_llm = false;
+                    app.llm_action_tx = None;
+                    app.llm_task_handle = None;
+                }
+                AgentEvent::Message(message) => {
+                    app.chat_history.push(message);
+                    app.is_dirty = true;
+                }
             }
         }
 

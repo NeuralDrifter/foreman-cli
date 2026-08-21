@@ -1,6 +1,7 @@
 use crate::api::{ChatMessage, ChatRequest, ChatResponse};
 use crate::app_paths::data_subdirectory;
 use crate::skills::{REMOTE_ORIGIN_FILE, RemoteSkillOrigin, Skill, SkillOrigin, parse_skill};
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::Write;
@@ -14,6 +15,7 @@ const MAX_SKILL_BYTES: usize = 64 * 1_024;
 const MAX_REVIEW_FINDINGS: usize = 12;
 const MAX_REVIEW_FIELD_CHARACTERS: usize = 1_000;
 const MAX_EXPLANATION_CHARACTERS: usize = 4_000;
+const MAX_MODEL_RESPONSE_BYTES: usize = 256 * 1024;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MODEL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -501,9 +503,23 @@ async fn request_model(api_key: &str, messages: Vec<ChatMessage>) -> Result<Stri
             response.status().as_u16()
         ));
     }
-    let response: ChatResponse = response
-        .json()
-        .await
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_MODEL_RESPONSE_BYTES as u64)
+    {
+        return Err("the safety model response was too large".to_string());
+    }
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk =
+            chunk.map_err(|_| "the safety model returned an unreadable response".to_string())?;
+        if body.len().saturating_add(chunk.len()) > MAX_MODEL_RESPONSE_BYTES {
+            return Err("the safety model response was too large".to_string());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let response: ChatResponse = serde_json::from_slice(&body)
         .map_err(|_| "the safety model returned an unreadable response".to_string())?;
     response
         .choices

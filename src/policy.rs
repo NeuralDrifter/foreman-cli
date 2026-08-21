@@ -56,7 +56,7 @@ impl ShellPolicy {
 ///
 /// This takes the session policy and ignores it on purpose: the signature says
 /// "whatever the session is, the answer is NoShell", and the test pins that for
-/// every variant. Agents keep the file tools, which spawn no process.
+/// every variant. Agents keep only read-only file tools, which spawn no process.
 pub(crate) fn dispatched_agent_policy(_session: ShellPolicy) -> ShellPolicy {
     ShellPolicy::NoShell
 }

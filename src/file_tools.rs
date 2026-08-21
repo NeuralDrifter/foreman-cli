@@ -7,8 +7,159 @@
 // absence of mechanism is checkable by reading this code.
 // ---------------------------------------------------------------------------
 
+use std::path::{Component, Path, PathBuf};
+
 const MAX_LIST_ENTRIES: usize = 500;
 const MAX_SEARCH_RESULTS: usize = 200;
+
+/// Whether a tool accepts model-supplied filesystem paths. Every such tool must
+/// pass through `confine_tool_args` before dispatch.
+pub(crate) fn tool_uses_filesystem(name: &str) -> bool {
+    matches!(
+        name,
+        "read_file"
+            | "list_files"
+            | "search_files"
+            | "write_file"
+            | "edit_file"
+            | "copy_lines"
+            | "delete_lines"
+            | "move_path"
+            | "create_directory"
+    )
+}
+
+/// Resolve every path in a file-tool call against the opened project and reject
+/// anything outside it. The returned arguments contain absolute, normalized
+/// paths, so validation and use operate on the same value.
+pub(crate) fn confine_tool_args(
+    name: &str,
+    args: &serde_json::Value,
+    project_root: &Path,
+) -> Result<serde_json::Value, String> {
+    if !args.is_object() {
+        return Err("tool arguments must be a JSON object".to_string());
+    }
+    let mut confined = args.clone();
+    match name {
+        "read_file" | "list_files" | "write_file" | "edit_file" | "delete_lines"
+        | "create_directory" => confine_argument(&mut confined, "path", project_root, true)?,
+        "search_files" => {
+            if confined.get("path").is_some() {
+                confine_argument(&mut confined, "path", project_root, true)?;
+            } else if let Some(object) = confined.as_object_mut() {
+                object.insert(
+                    "path".to_string(),
+                    serde_json::Value::String(project_root.to_string_lossy().into_owned()),
+                );
+            }
+        }
+        "copy_lines" => {
+            confine_argument(&mut confined, "source", project_root, true)?;
+            confine_argument(&mut confined, "dest", project_root, true)?;
+        }
+        "move_path" => {
+            confine_argument(&mut confined, "from", project_root, true)?;
+            confine_argument(&mut confined, "to", project_root, true)?;
+        }
+        _ => return Err(format!("'{name}' is not a filesystem tool")),
+    }
+    Ok(confined)
+}
+
+fn confine_argument(
+    args: &mut serde_json::Value,
+    field: &str,
+    project_root: &Path,
+    required: bool,
+) -> Result<(), String> {
+    let Some(value) = args.get(field).and_then(serde_json::Value::as_str) else {
+        return if required {
+            Err(format!("Error: '{field}' is required"))
+        } else {
+            Ok(())
+        };
+    };
+    let resolved = confined_path(project_root, value)?;
+    let object = args
+        .as_object_mut()
+        .ok_or_else(|| "tool arguments must be a JSON object".to_string())?;
+    object.insert(
+        field.to_string(),
+        serde_json::Value::String(resolved.to_string_lossy().into_owned()),
+    );
+    Ok(())
+}
+
+fn confined_path(project_root: &Path, supplied: &str) -> Result<PathBuf, String> {
+    let root = std::fs::canonicalize(project_root)
+        .map_err(|error| format!("Could not resolve the project root: {error}"))?;
+    let supplied = Path::new(supplied);
+    let candidate = if supplied.is_absolute() {
+        supplied.to_path_buf()
+    } else {
+        root.join(supplied)
+    };
+    let normalized = normalize_path(&candidate)?;
+    if !normalized.starts_with(&root) {
+        return Err(format!(
+            "REFUSED: '{}' is outside the opened project '{}'. Agent file tools are workspace-confined.",
+            supplied.display(),
+            root.display()
+        ));
+    }
+
+    if normalized.exists() {
+        let resolved = std::fs::canonicalize(&normalized)
+            .map_err(|error| format!("Could not resolve '{}': {error}", supplied.display()))?;
+        if !resolved.starts_with(&root) {
+            return Err(format!(
+                "REFUSED: '{}' resolves outside the opened project '{}'.",
+                supplied.display(),
+                root.display()
+            ));
+        }
+        return Ok(resolved);
+    }
+
+    let mut existing = normalized.as_path();
+    while !existing.exists() {
+        existing = existing
+            .parent()
+            .ok_or_else(|| format!("Could not find a safe parent for '{}'.", supplied.display()))?;
+    }
+    let resolved_parent = std::fs::canonicalize(existing)
+        .map_err(|error| format!("Could not resolve '{}': {error}", existing.display()))?;
+    if !resolved_parent.starts_with(&root) {
+        return Err(format!(
+            "REFUSED: '{}' has a parent outside the opened project '{}'.",
+            supplied.display(),
+            root.display()
+        ));
+    }
+    Ok(normalized)
+}
+
+fn normalize_path(path: &Path) -> Result<PathBuf, String> {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    return Err(format!(
+                        "Path '{}' escapes its filesystem root.",
+                        path.display()
+                    ));
+                }
+            }
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                normalized.push(component.as_os_str())
+            }
+        }
+    }
+    Ok(normalized)
+}
 
 pub(crate) fn tool_list_files(args: &serde_json::Value) -> String {
     let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
@@ -1216,6 +1367,86 @@ pub(crate) fn tool_summarize_mutation(name: &str, args: &serde_json::Value) -> S
 }
 
 #[cfg(test)]
+mod workspace_confinement_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    fn workspace() -> PathBuf {
+        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "foreman_cli_tool_workspace_{}_{}",
+            std::process::id(),
+            sequence
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn every_file_tool_is_classified_for_confinement() {
+        for name in [
+            "read_file",
+            "list_files",
+            "search_files",
+            "write_file",
+            "edit_file",
+            "copy_lines",
+            "delete_lines",
+            "move_path",
+            "create_directory",
+        ] {
+            assert!(tool_uses_filesystem(name), "{name} bypasses confinement");
+        }
+        assert!(!tool_uses_filesystem("run_command"));
+    }
+
+    #[test]
+    fn relative_paths_resolve_inside_the_workspace() {
+        let root = workspace();
+        let args = serde_json::json!({ "path": "src/new.rs", "content": "" });
+
+        let confined = confine_tool_args("write_file", &args, &root).unwrap();
+
+        assert_eq!(
+            confined["path"].as_str().map(PathBuf::from),
+            Some(std::fs::canonicalize(&root).unwrap().join("src/new.rs"))
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn parent_and_absolute_paths_outside_the_workspace_are_refused() {
+        let root = workspace();
+        let outside = root.parent().unwrap().join("outside.txt");
+        for path in ["../outside.txt".to_string(), outside.display().to_string()] {
+            let args = serde_json::json!({ "path": path });
+            assert!(confine_tool_args("read_file", &args, &root).is_err());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn every_path_in_copy_and_move_calls_is_confined() {
+        let root = workspace();
+        let outside = root.parent().unwrap().join("outside.txt");
+        let copy = serde_json::json!({
+            "source": "inside.txt",
+            "dest": outside.display().to_string()
+        });
+        let move_call = serde_json::json!({
+            "from": outside.display().to_string(),
+            "to": "inside.txt"
+        });
+
+        assert!(confine_tool_args("copy_lines", &copy, &root).is_err());
+        assert!(confine_tool_args("move_path", &move_call, &root).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
 mod line_range_tests {
     use super::*;
     use crate::policy::ShellPolicy;
@@ -1563,11 +1794,11 @@ mod line_range_tests {
         );
     }
 
-    /// The whole point: both tools are plain std::fs work, so No-Shell
-    /// dispatched agents get them — the shell-splice workaround they never had.
+    /// Both tools remain available in an interactive No-Shell session and use
+    /// the normal mutation approval gate.
     #[test]
     fn line_tools_are_offered_without_a_shell_and_gated_like_writes() {
-        let names: Vec<String> = get_tools(ShellPolicy::NoShell, 1)
+        let names: Vec<String> = get_tools(ShellPolicy::NoShell, 0)
             .into_iter()
             .map(|t| t.function.name)
             .collect();
